@@ -5,7 +5,7 @@ export async function request<T>(endpoint: string, init?: RequestInit): Promise<
   try {
     response = await fetch(`/api${endpoint}`, { ...init, headers: { 'Content-Type': 'application/json', ...init?.headers } });
   } catch {
-    throw new Error('Cannot reach the local API. Is the Python backend running on 127.0.0.1:8000?');
+    throw new Error('Cannot reach the local API. Is the Rust backend running on 127.0.0.1:8000?');
   }
   let data: unknown;
   try { data = await response.json(); } catch { data = null; }

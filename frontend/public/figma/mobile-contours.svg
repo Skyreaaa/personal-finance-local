@@ -1,0 +1,26 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="382" height="181" viewBox="0 0 382 181" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="Pennyglide / Embossed gliding contours" opacity="0.24" clip-path="url(#clip0_0_86)">
+<path id="Vector" d="M240.66 -20L432 10V211H202.46C275.04 123.08 148.98 39.82 240.66 -20Z" fill="url(#paint0_linear_0_86)"/>
+<path id="Vector_2" d="M305.6 -30C198.64 36.2 424.02 103.17 259.76 201" stroke-width="11" stroke="white" stroke-opacity="0.09"/>
+<path id="Vector_3" d="M191 -28C305.6 24 267.4 67 432 80" stroke-width="3" stroke="white" stroke-opacity="0.35"/>
+<path id="Vector_4" d="M194.82 -21C297.96 28 263.58 71 432 84" stroke-width="5" stroke="#153CB9" stroke-opacity="0.15"/>
+<path id="Vector_5" d="M197.9 -6C317.1 46 276.14 89 432 102" stroke-width="5" stroke="white" stroke-opacity="0.35"/>
+<path id="Vector_6" d="M201.72 1C309.46 50 272.32 93 432 106" stroke-width="5" stroke="#153CB9" stroke-opacity="0.15"/>
+<path id="Vector_7" d="M204.8 16C328.6 68 284.88 111 432 124" stroke-width="3" stroke="white" stroke-opacity="0.35"/>
+<path id="Vector_8" d="M208.62 23C320.96 72 281.06 115 432 128" stroke-width="5" stroke="#153CB9" stroke-opacity="0.15"/>
+<path id="Vector_9" d="M211.7 38C340.1 90 293.62 133 432 146" stroke-width="3" stroke="white" stroke-opacity="0.35"/>
+<path id="Vector_10" d="M215.52 45C332.46 94 289.8 137 432 150" stroke-width="5" stroke="#153CB9" stroke-opacity="0.15"/>
+<path id="Vector_11" d="M218.6 60C351.6 112 302.36 155 432 168" stroke-width="3" stroke="white" stroke-opacity="0.35"/>
+<path id="Vector_12" d="M222.42 67C343.96 116 298.54 159 432 172" stroke-width="5" stroke="#153CB9" stroke-opacity="0.15"/>
+</g>
+<defs>
+<linearGradient id="paint0_linear_0_86" x1="202.46" y1="-20" x2="433.455" y2="209.535" gradientUnits="userSpaceOnUse">
+<stop stop-color="#EAF1FF" stop-opacity="0.03"/>
+<stop offset="0.6" stop-color="#EAF1FF" stop-opacity="0.3"/>
+<stop offset="1" stop-color="#EAF1FF" stop-opacity="0.02"/>
+</linearGradient>
+<clipPath id="clip0_0_86">
+<rect width="382" height="181" fill="white"/>
+</clipPath>
+</defs>
+</svg>

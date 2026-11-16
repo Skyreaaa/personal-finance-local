@@ -1,0 +1,12 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="25" height="25" viewBox="0 0 25 25" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="Navigation / Reports icon">
+<path id="Vector" d="M5.85938 5.07812H15.2344L19.5312 9.375V21.0938C19.5312 22.2656 18.75 23.0469 17.5781 23.0469H5.85938C4.6875 23.0469 3.90625 22.2656 3.90625 21.0938V7.03125C3.90625 5.85938 4.6875 5.07812 5.85938 5.07812Z" fill="#2A3E65"/>
+<path id="Vector_2" d="M6.64062 3.125H15.625L20.3125 7.8125V20.3125C20.3125 21.4844 19.5312 22.2656 18.3594 22.2656H6.64062C5.46875 22.2656 4.6875 21.4844 4.6875 20.3125V5.07812C4.6875 3.90625 5.46875 3.125 6.64062 3.125Z" fill="#8A9AB7"/>
+<path id="Vector_3" d="M15.625 3.125V7.8125H20.3125" fill="#526482"/>
+<path id="Vector_4" d="M8.98438 14.0625L12.1094 11.3281L14.8438 13.2812L17.5781 9.375" stroke-width="2.03125" stroke-linecap="round" stroke-linejoin="round" stroke="#D2F67D"/>
+<g id="Vector_5">
+<path d="M8.98438 17.1875H17.1875Z" fill="black"/>
+<path d="M8.98438 17.1875H17.1875" stroke-width="1.5625" stroke-linecap="round" stroke="#526482"/>
+</g>
+</g>
+</svg>

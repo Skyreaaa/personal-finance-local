@@ -1,0 +1,32 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="44" height="44" viewBox="0 0 44 44" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="Brand / Pennyglide Symbol">
+<path id="Vector" d="M4.98438 23.375C10.4844 19.4219 14.9531 17.875 19.0781 20.1094C22.6875 21.8281 25.6094 20.9688 29.0469 18.7344" stroke-width="4.78596" stroke-linecap="round" stroke="#1D326B"/>
+<path id="Vector_2" d="M4.98438 21.8281C10.4844 17.875 14.9531 16.3281 19.0781 18.5625C22.6875 20.2813 25.7813 19.4219 29.0469 17.1875" stroke-width="3.85965" stroke-linecap="round" stroke="url(#paint0_linear_0_293)"/>
+<path id="Vector_3" d="M4.98438 31.625C9.96875 27.5 15.4688 25.4375 19.25 27.3281C22.8594 29.0469 25.7813 28.0156 29.2188 25.4375" stroke-width="4.32281" stroke-linecap="round" stroke="#233877"/>
+<path id="Vector_4" d="M4.98438 30.25C9.96875 25.9531 15.4688 23.8906 19.25 25.7813C22.8594 27.5 25.7813 26.4688 29.2188 24.0625" stroke-width="3.39649" stroke-linecap="round" stroke="url(#paint1_linear_0_293)"/>
+<g id="Group">
+<path id="Vector_5" d="M34.2179 32.3728C39.1805 30.4678 41.5765 24.6849 39.5695 19.4564C37.5625 14.2279 31.9124 11.5336 26.9497 13.4386C21.987 15.3436 19.591 21.1264 21.5981 26.355C23.6051 31.5835 29.2552 34.2778 34.2179 32.3728Z" fill="#142654"/>
+<path id="Vector_6" d="M20.7974 24.269C22.83 29.5642 28.6277 32.6776 34.0947 32.0518C38.5762 28.8587 40.8014 22.6656 38.7688 17.3704" fill="#213A7D"/>
+<path id="Vector_7" d="M33.1708 29.645C38.0448 27.774 40.3966 22.0905 38.4235 16.9506C36.4505 11.8107 30.8999 9.16073 26.0258 11.0317C21.1517 12.9027 18.8 18.5861 20.773 23.726C22.7461 28.8659 28.2967 31.5159 33.1708 29.645Z" fill="url(#paint2_linear_0_293)" stroke-width="0.926316" stroke="#1C3379"/>
+<path id="Vector_8" d="M36.498 17.6898C38.0288 21.6776 36.1807 26.0962 32.37 27.559C28.5594 29.0218 24.2293 26.9748 22.6985 22.9869C21.1677 18.999 23.0159 14.5804 26.8265 13.1177C30.6372 11.6549 34.9672 13.7019 36.498 17.6898Z" stroke-width="0.617544" stroke="#7FAE44"/>
+<path id="Vector_9" d="M27.0294 23.7178L28.5983 21.0904L31.1154 21.4129L32.7718 17.095" stroke-width="1.23509" stroke-linecap="round" stroke-linejoin="round" stroke="#1D3878"/>
+<path id="Vector_10" d="M33.0797 17.8973C33.5228 17.7272 33.7441 17.2301 33.5741 16.787C33.404 16.3439 32.9069 16.1226 32.4638 16.2927C32.0207 16.4628 31.7994 16.9599 31.9695 17.403C32.1396 17.8461 32.6366 18.0674 33.0797 17.8973Z" fill="#1D3878"/>
+<path id="Vector_11" d="M24.9238 16.7937C26.2204 15.3755 28.4052 14.3527 30.4783 14.4774" stroke-width="0.77193" stroke-linecap="round" stroke="white" stroke-opacity="0.72"/>
+</g>
+</g>
+<defs>
+<linearGradient id="paint0_linear_0_293" x1="4.98438" y1="21.8281" x2="6.71014" y2="12.8797" gradientUnits="userSpaceOnUse">
+<stop stop-color="#3258E7"/>
+<stop offset="1" stop-color="#89A4FF"/>
+</linearGradient>
+<linearGradient id="paint1_linear_0_293" x1="4.98438" y1="24.0625" x2="7.95059" y2="35.6802" gradientUnits="userSpaceOnUse">
+<stop stop-color="#AEEA58"/>
+<stop offset="1" stop-color="#E6FF9B"/>
+</linearGradient>
+<linearGradient id="paint2_linear_0_293" x1="17.2005" y1="14.4194" x2="42.5534" y2="24.9101" gradientUnits="userSpaceOnUse">
+<stop stop-color="#EDFFA9"/>
+<stop offset="0.52" stop-color="#CFFC75"/>
+<stop offset="1" stop-color="#A4D844"/>
+</linearGradient>
+</defs>
+</svg>

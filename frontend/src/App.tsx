@@ -3,7 +3,7 @@ import type { CSSProperties, ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import {
   Activity, ArrowRight, BarChart3, Check,
-  ChevronRight, CircleHelp, CreditCard, Fingerprint, Home, Menu, Moon, Plus, RefreshCw,
+  ChevronRight, CircleHelp, CreditCard, Home, Menu, Moon, Plus, RefreshCw,
   ShieldCheck, Sun, Target, X,
 } from 'lucide-react';
 import { api } from './api';
@@ -20,6 +20,17 @@ const nav: { page: Page; icon: typeof Home; short: string }[] = [
   { page: 'Reports', icon: BarChart3, short: 'Reports' },
 ];
 
+const asset = (name: string) => '/figma/' + name + '.svg';
+const desktopIcons: Record<Page, string> = {
+  Dashboard: 'icon-home', Transactions: 'icon-activity', Simulator: 'icon-plan',
+  Goals: 'icon-goals', Reports: 'icon-reports',
+};
+const mobileIcons: Record<Page, string> = {
+  Dashboard: 'mobile-icon-home', Transactions: 'mobile-icon-activity',
+  Simulator: 'mobile-icon-plan', Goals: 'mobile-icon-goals', Reports: 'icon-reports',
+};
+const mobilePages: Page[] = ['Dashboard', 'Transactions', 'Goals', 'Simulator'];
+const dateLabel = new Intl.DateTimeFormat('en-US', { weekday: 'long', day: 'numeric', month: 'short' }).format(new Date()).toUpperCase();
 type Theme = 'light' | 'dark';
 type TransitionDocument = Document & { startViewTransition?: (callback: () => void) => { ready: Promise<void> } };
 
@@ -125,19 +136,19 @@ export default function App() {
   const themeButton = <button className="icon-button theme-control" onClick={() => void toggleTheme()} aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`} title="Change theme with wave transition">{theme === 'light' ? <Moon size={19} /> : <Sun size={19} />}</button>;
   return <div className="app">
     <aside className="sidebar">
-      <div className="brand"><span className="brand-logo"><Fingerprint size={25} /></span><span>pennyglide</span></div>
+      <div className="brand"><span className="brand-logo"><img src={asset("brand-mark")} alt="" width="42" height="42" /></span><span>pennyglide</span></div>
       <div className="side-label">YOUR WORKSPACE</div>
-      <nav aria-label="Desktop navigation">{nav.map(({ page: n, icon: Icon }) => <button key={n} className={`side-link ${page === n ? 'active' : ''}`} onClick={() => changePage(n)}><Icon size={19} /><span>{n === 'Simulator' ? 'Purchase simulator' : n === 'Goals' ? 'Savings goals' : n}</span></button>)}</nav>
+      <nav aria-label="Desktop navigation">{nav.map(({ page: n }) => <button key={n} className={`side-link ${page === n ? 'active' : ''}`} onClick={() => changePage(n)}><img className="side-pictogram" src={asset(desktopIcons[n])} alt="" width="25" height="25" /><span>{n === 'Simulator' ? 'Purchase simulator' : n === 'Goals' ? 'Savings goals' : n}</span></button>)}</nav>
       <div className="sidebar-footer"><div className="sidebar-rule" /><strong>LOCAL FIRST</strong><span>Data stored on your device</span><Pill tone="lime">DEMO MODE</Pill></div>
     </aside>
     <div className="app-main">
       <header className="top-bar">
-        <div className="headlines"><div className="eyebrow-mobile">MONDAY • PERSONAL FINANCE</div><h1>{page === 'Dashboard' ? 'Overview' : page === 'Goals' ? 'Savings goals' : page === 'Simulator' ? 'Before you buy' : page}</h1><p>{page === 'Dashboard' ? 'Your money, in focus.' : page === 'Transactions' ? 'Review suggestions. Understand every expense.' : page === 'Simulator' ? 'A better buying decision starts with a plan.' : page === 'Goals' ? 'Make room for the things that matter.' : 'Financial clarity, without a spreadsheet.'}</p></div>
+        <div className="headlines"><div className="eyebrow-mobile">{dateLabel}</div><h1>{page === 'Dashboard' ? <><span className="desktop-only-title">Overview</span><span className="mobile-only-title">Your money.</span></> : page === 'Goals' ? 'Savings goals' : page === 'Simulator' ? 'Before you buy' : page}</h1><p>{page === 'Dashboard' ? 'Your money, in focus.' : page === 'Transactions' ? 'Review suggestions. Understand every expense.' : page === 'Simulator' ? 'A better buying decision starts with a plan.' : page === 'Goals' ? 'Make room for the things that matter.' : 'Financial clarity, without a spreadsheet.'}</p></div>
         <div className="header-actions">{themeButton}<Pill tone="blue">NOV 2026</Pill><Pill tone="peach">DEMO DATA</Pill><button className="header-sync" onClick={() => setDrawer('sync')}><RefreshCw size={15} /> <span>Sync status</span></button><div className="mobile-menu"><button className="icon-button" onClick={() => setMenuOpen(!menuOpen)} aria-label="More pages"><Menu size={21} /></button>{menuOpen && <div className="mobile-pop"><button onClick={() => changePage('Reports')}>Reports</button><button onClick={() => setReconcile(true)}>Reconcile balance</button></div>}</div></div>
       </header>
       {error && <div role="alert" className="error-banner"><strong>Action needed:</strong> {error}<button onClick={() => setError('')} aria-label="Dismiss error"><X size={18}/></button></div>}
       {notice && <div role="status" className="notice"><Check size={16} />{notice}</div>}
-      {loading ? <div className="loading-view"><RefreshCw className="spin" /> Loading local finance data…</div> : !data ? <div className="connection-view"><Empty title="Local backend unavailable" message="Start the Python API on port 8000, then refresh this page." /><button className="primary" onClick={() => void reload()}>Retry connection</button></div> : <main className="page-area" key={page}>
+      {loading ? <div className="loading-view"><RefreshCw className="spin" /> Loading local finance data…</div> : !data ? <div className="connection-view"><Empty title="Local backend unavailable" message="Start the Rust API on port 8000, then refresh this page." /><button className="primary" onClick={() => void reload()}>Retry connection</button></div> : <main className="page-area" key={page}>
         {page === 'Dashboard' && <>
           <div className="overview-kpis">
             <button className="card hero-card texture-contour reveal" style={{ '--order': 0 } as CSSProperties} onClick={() => setDrawer('balance')}>
@@ -146,6 +157,15 @@ export default function App() {
             <button className="card reserved-card texture-stack reveal" style={{ '--order': 1 } as CSSProperties} onClick={() => setDrawer('reserved')}><div className="kicker">RESERVED FOR GOALS</div><div className="kpi-number">{currency(data.balance.reserved)}</div><p>From {currency(data.balance.bank_balance)} total</p><Progress value={data.balance.bank_balance > 0 ? data.balance.reserved / data.balance.bank_balance * 100 : 0}/></button>
             <button className="card score-card texture-rings reveal" style={{ '--order': 2 } as CSSProperties} onClick={() => setDrawer('score')}><div className="kicker">FINANCIAL WELLNESS</div><div className="score-line"><strong>{data.score ?? '—'}</strong><small>/100</small></div><Pill tone="green">Internal estimate</Pill><p>Not a credit score</p></button>
             <button className="card sync-card reveal" style={{ '--order': 3 } as CSSProperties} onClick={() => setDrawer('sync')}><div className="kicker">GMAIL SYNC</div><h3>Mandiri notifications</h3><Pill tone="peach">Demo • not connected</Pill><p>Local storage · No live Gmail access</p></button>
+          </div>
+          <div className="mobile-finance-pulse card reveal" style={{ '--order': 1 } as CSSProperties}>
+            <div className="mobile-score-pulse"><span>Financial wellness</span><strong>{data.score ?? '—'}<small> /100 · demo</small></strong></div>
+            <div className="mobile-review-pulse"><span>Review queue</span><strong>{data.review_count} transactions</strong><button className="pill pill-peach" onClick={() => changePage('Transactions')}>Fix categories</button></div>
+          </div>
+          <div className="mobile-monthly card reveal" style={{ '--order': 2 } as CSSProperties}>
+            <h2>This month</h2><div className="mobile-monthly-totals"><span>Income&nbsp; {currency(totals.income)}</span><span>Spent&nbsp; {currency(totals.expense)}</span></div>
+            <Progress value={totals.income > 0 ? totals.expense / totals.income * 100 : 0} />
+            <small>{totals.income > 0 ? Math.round(totals.expense / totals.income * 100) : 0}% of recorded income spent</small>
           </div>
           <div className="overview-mid">
             <button className="card chart-card texture-grid reveal" style={{ '--order': 4 } as CSSProperties} onClick={() => setDrawer('cashflow')}><div className="card-top"><div><h2>Cash flow</h2><p>Income vs spending this month</p></div><Pill>Nov 2026</Pill></div><div className="bar-chart two-bars"><div className="bar-group"><div className="bar income" style={{ height: `${Math.max(7, totals.income / Math.max(totals.income, totals.expense, 1) * 100)}%` }} /><div className="bar expense" style={{ height: `${Math.max(7, totals.expense / Math.max(totals.income, totals.expense, 1) * 100)}%` }} /></div></div><div className="chart-labels"><span><i className="dot dot-blue" /> Income {compact(totals.income)}</span><span><i className="dot dot-slate" /> Spending {compact(totals.expense)}</span></div></button>
@@ -178,7 +198,7 @@ export default function App() {
           <div className="report-main"><section className="card texture-grid reveal" style={{ '--order': 3 } as CSSProperties}><h2>Income and expenses</h2><p>Based only on transactions stored locally</p>{report?.months.map((m, i) => <div className="report-month" key={m.month}><strong>{m.month}</strong><div className="stacked-bar"><span className="income-bar" style={{ width: `${m.income / Math.max(m.income, m.expense, 1) * 100}%` }} /><span className="expense-bar" style={{ width: `${m.expense / Math.max(m.income, m.expense, 1) * 100}%` }} /></div><small>{currency(m.income)} in · {currency(m.expense)} out</small><span className="sr-only">Month {i + 1}</span></div>)}</section><section className="card texture-grain reveal" style={{ '--order': 4 } as CSSProperties}><h2>Spending breakdown</h2><p>Categories use your stored corrections</p><div className="category-list">{spendCategories.map(([name, amount]) => <div className="category-row" key={name}><div><span>{name}</span><span>{compact(amount)}</span></div><Progress value={amount / maxCategory * 100}/></div>)}</div></section></div>
         </>}
       </main>}
-      <nav className="bottom-nav" aria-label="Mobile navigation">{nav.filter(i => i.page !== 'Reports').map(({page: p, icon: Icon, short}) => <button key={p} className={page === p ? 'selected' : ''} onClick={() => changePage(p)}><Icon size={20}/><span>{short}</span></button>)}</nav>
+      <nav className="bottom-nav" aria-label="Mobile navigation">{mobilePages.map(p => { const item = nav.find(n => n.page === p)!; return <button key={p} className={page === p ? 'selected' : ''} onClick={() => changePage(p)} aria-current={page === p ? 'page' : undefined}><img src={asset(mobileIcons[p])} alt="" width="24" height="24" /><span>{item.short}</span></button>; })}</nav>
     </div>
 
     {drawer !== 'none' && data && <div className="backdrop" onClick={() => setDrawer('none')}><section className="detail-drawer" role="dialog" aria-modal="true" aria-label="Finance details" onClick={e => e.stopPropagation()}><button className="close-button" onClick={() => setDrawer('none')} aria-label="Close details"><X size={20}/></button><div className="kicker">PENNYGLIDE / DETAILS</div><h2>{drawer === 'balance' ? 'Available to spend' : drawer === 'reserved' ? 'Reserved savings' : drawer === 'score' ? 'Financial wellness' : drawer === 'sync' ? 'Mandiri Gmail sync' : drawer === 'cashflow' ? 'Income and expenses' : drawer === 'categories' ? 'Category breakdown' : 'Saving streak'}</h2>

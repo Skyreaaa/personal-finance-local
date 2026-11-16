@@ -25,3 +25,69 @@
 @media(max-width:900px){.sidebar{display:none}.top-bar{padding:29px 22px 18px;height:125px}.headlines h1{font-size:29px}.headlines p{font-size:12px}.header-actions .pill,.header-sync{display:none}.mobile-menu{display:block;position:relative}.mobile-pop{position:absolute;right:0;top:45px;display:grid;background:var(--surface);box-shadow:0 15px 35px #0002;border-radius:13px;padding:8px;min-width:190px;z-index:20}.mobile-pop button{border:0;background:transparent;color:var(--ink);text-align:left;padding:13px;border-radius:9px}.mobile-pop button:hover{background:var(--soft)}.page-area{padding:0 22px 113px}.bottom-nav{display:flex;position:fixed;left:0;right:0;bottom:0;height:78px;background:var(--surface);border-top:1px solid var(--subtle);z-index:20;justify-content:space-around;padding:8px 12px max(8px,env(safe-area-inset-bottom))}.bottom-nav button{border:0;color:var(--muted);background:transparent;min-width:65px;border-radius:12px;display:flex;align-items:center;flex-direction:column;gap:5px;justify-content:center;font-size:11px}.bottom-nav button.selected{background:var(--soft);color:var(--blue);font-weight:800}.overview-mid,.overview-bottom{grid-template-columns:1fr 1fr}.overview-mid>.card:last-child,.overview-bottom>.card:last-child{grid-column:span 2}.simulator-layout{grid-template-columns:1fr 1fr}.goal-banner{grid-template-columns:repeat(3,1fr)}.goal-banner strong{font-size:21px}.report-main{grid-template-columns:1fr}}
 @media(max-width:620px){.top-bar{padding:28px 19px 13px;height:138px}.eyebrow-mobile{display:block;font-size:10px;letter-spacing:.6px;color:var(--muted);font-weight:700;margin-bottom:10px}.headlines h1{font-size:30px;letter-spacing:-1.3px}.headlines p{margin-top:7px}.page-area{padding:0 18px 110px}.card{padding:19px;border-radius:19px}.overview-kpis{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:11px}.overview-kpis .hero-card{grid-column:span 2;height:182px}.overview-kpis .reserved-card{grid-column:span 2;height:135px}.overview-kpis .score-card,.overview-kpis .sync-card{height:144px}.hero-number{font-size:32px;margin-top:20px}.hero-foot{margin-top:19px}.kpi-number{font-size:25px;margin:15px 0 6px}.reserved-card .progress{margin-top:9px}.score-line{margin-top:12px}.score-line strong{font-size:38px}.score-card .pill{position:static;margin-top:12px;font-size:9px;padding:6px 9px;min-height:21px}.score-card p{display:none}.sync-card h3{font-size:15px;margin:17px 0 9px}.sync-card .pill{font-size:9px;padding:6px 8px;min-height:20px}.sync-card p{display:none}.overview-mid,.overview-bottom{display:grid;grid-template-columns:1fr;gap:12px;margin-top:12px}.overview-mid>.card,.overview-bottom>.card,.overview-mid>.card:last-child,.overview-bottom>.card:last-child{grid-column:span 1;height:auto;min-height:250px}.overview-mid .chart-card{min-height:290px}.overview-mid .category-card{min-height:275px}.overview-mid .goal-snapshot{min-height:247px}.overview-bottom .reviews-card{min-height:286px}.overview-bottom .simulator-preview{min-height:267px}.overview-bottom .streak-preview{min-height:238px}.goal-snapshot h2{margin:23px 0 12px}.goal-snapshot .inline-primary{margin-top:17px}.preview-row{gap:7px}.preview-row>b{font-size:11px}.preview-row .pill{display:none}.overview-bottom .card-top h2{font-size:19px}.simulator-layout,.scenario-grid,.goal-grid,.report-kpis,.report-main{grid-template-columns:1fr}.simulator-form,.capacity-card{min-height:260px}.capacity-card .big-number{font-size:34px;margin:35px 0 15px}.scenario-grid{gap:11px}.scenario-card{min-height:180px}.scenario-card strong{margin:22px 0 13px;font-size:31px}.goal-banner{grid-template-columns:1fr 1fr;gap:17px}.goal-banner>div:first-child{grid-column:span 2}.goal-banner strong{font-size:25px}.banner-action{grid-column:span 2}.goal-card{height:300px}.savings-streak{display:block}.savings-streak .week-boxes{max-width:270px}.section-head{align-items:flex-start}.section-head h2{font-size:20px}.section-head p{font-size:12px}.section-head .secondary{font-size:11px;padding:11px}.report-kpis .card{min-height:160px}.report-kpis strong{font-size:26px;margin:20px 0}.report-main .card{min-height:310px}.error-banner{margin:0 18px 16px}.detail-drawer{padding:50px 22px}.modal{padding:24px}.notice{left:15px;right:15px;bottom:86px;margin:0}.header-actions{gap:7px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.001ms!important;animation-delay:0ms!important;transition-duration:.001ms!important;scroll-behavior:auto!important}}
+
+/* Pennyglide Figma asset mapping. Original vector marks/contours from the approved Figma file. */
+.brand-logo{background:transparent;transform:none;width:44px;height:44px;border-radius:0;flex:0 0 44px}
+.brand-logo img{width:44px;height:44px;object-fit:contain}
+.brand{gap:8px;font-size:17px;letter-spacing:-.35px;padding:2px 10px 50px}
+.side-pictogram{width:25px;height:25px;flex:0 0 25px;object-fit:contain}
+.sidebar nav .side-link{gap:13px;font-size:15px}
+.desktop-only-title{display:inline}
+.mobile-only-title{display:none}
+.mobile-finance-pulse,.mobile-monthly{display:none}
+:root{--figma-root-grain: url('/figma/mobile-card-grain.svg')}
+.app-main{position:relative}
+.app-main:before{content:"";position:absolute;inset:0;pointer-events:none;opacity:.09;background-image:var(--figma-root-grain);background-repeat:repeat;background-size:375px 375px;mix-blend-mode:multiply}
+:root[data-theme=dark] .app-main:before{opacity:.055;mix-blend-mode:screen}
+.texture-contour::before{background-image:url('/figma/desktop-contours.svg');background-size:auto 112%;background-position:right -12px top -12px;opacity:.20}
+.texture-rings::before{background-image:url('/figma/desktop-rings.svg');background-size:300px auto;background-position:right -18px top -38px;opacity:.26}
+.texture-stack::before{background-image:url('/figma/desktop-stack.svg');background-size:170px auto;background-position:right 2% top 11%;opacity:.35}
+.texture-grid::before{background-image:url('/figma/desktop-grid.svg');background-size:auto 100%;background-position:right top;opacity:.28;mask-image:none}
+.texture-grain::before{background-image:url('/figma/mobile-card-grain.svg');background-size:375px 375px;background-repeat:repeat;opacity:.16;mask-image:none}
+.texture-ticks::before{background-image:url('/figma/desktop-ticks.svg');background-size:auto 100%;background-position:right top;opacity:.28}
+:root[data-theme=dark] .texture-contour::before{opacity:.15}
+:root[data-theme=dark] .texture-rings::before{opacity:.21}
+:root[data-theme=dark] .texture-stack::before{opacity:.19}
+:root[data-theme=dark] .texture-grid::before{opacity:.17}
+:root[data-theme=dark] .texture-grain::before{opacity:.11}
+/* Figma iPhone 15 Plus: fixed 430px artboard scales as a fluid 430px max-width screen. */
+@media(max-width:620px){
+  .top-bar{height:126px;padding:37px 24px 0}
+  .headlines h1{font-size:29px;letter-spacing:-1px;line-height:1.08}
+  .headlines p{display:none}
+  .eyebrow-mobile{display:block;font-size:11px;font-weight:600;color:var(--muted);letter-spacing:.15px;margin-bottom:13px}
+  .desktop-only-title{display:none}.mobile-only-title{display:inline}
+  .page-area{padding:8px 24px 116px}
+  .overview-kpis{grid-template-columns:1fr}
+  .overview-kpis .hero-card{grid-column:1;height:181px;border-radius:24px;padding:21px 22px}
+  .overview-kpis .reserved-card,.overview-kpis .score-card,.overview-kpis .sync-card{display:none}
+  .overview-kpis .hero-number{font-size:33px;letter-spacing:-1.2px}
+  .mobile-finance-pulse,.mobile-monthly{display:block;margin-top:13px;border-radius:21px;position:relative}
+  .mobile-finance-pulse{display:grid;grid-template-columns:1fr 1fr;gap:12px;min-height:116px;padding:15px 17px}
+  .mobile-score-pulse,.mobile-review-pulse{display:flex;flex-direction:column;align-items:flex-start;gap:7px;min-width:0}
+  .mobile-finance-pulse span{font-size:12px;color:var(--muted)}
+  .mobile-finance-pulse strong{font-size:25px;font-weight:750;line-height:1.1}
+  .mobile-finance-pulse strong small{font-size:11px;font-weight:500;color:var(--muted)}
+  .mobile-review-pulse strong{font-size:17px;white-space:nowrap;letter-spacing:-.4px}
+  .mobile-review-pulse button{margin:2px 0 0;padding:5px 13px;font-size:11px;min-height:25px;border:0;cursor:pointer}
+  .mobile-monthly{min-height:126px;padding:16px 18px}
+  .mobile-monthly h2{font-size:17px;margin-bottom:17px}
+  .mobile-monthly-totals{display:flex;justify-content:space-between;gap:6px;font-size:11px;color:var(--muted);margin-bottom:14px}
+  .mobile-monthly .progress{height:11px;margin:0 0 7px}
+  .mobile-monthly small{font-size:11px;color:var(--muted)}
+  .overview-mid .chart-card,.overview-mid .category-card,.overview-bottom .simulator-preview,.overview-bottom .streak-preview{display:none}
+  .overview-mid{margin-top:13px}
+  .overview-mid .goal-snapshot{height:127px;min-height:127px;padding:17px 18px}
+  .overview-mid .goal-snapshot h2{font-size:20px}
+  .overview-bottom{margin-top:13px}
+  .overview-bottom .reviews-card{min-height:96px;padding:15px 17px}
+  .reviews-card .transaction-preview{display:none}
+  .bottom-nav{height:81px;bottom:0;display:grid;grid-template-columns:repeat(4,1fr);padding:7px 12px max(12px,env(safe-area-inset-bottom))}
+  .bottom-nav button{gap:4px;padding:6px 0}
+  .bottom-nav button img{display:block;width:24px;height:24px;object-fit:contain}
+  .bottom-nav button.selected{color:var(--ink);font-weight:700}
+  .bottom-nav button.selected:before{background:var(--blue)}
+}
+@media(prefers-reduced-motion:reduce){
+  .reveal{animation:none!important;opacity:1!important}
+}

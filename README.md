@@ -1,8 +1,50 @@
 # Pennyglide — Local-first Personal Finance
 
-> **MVP prototype with real local CRUD functionality.** A React desktop/mobile-friendly UI backed by Python FastAPI and SQLite. No Codex API key, external AI API, bank API, or cloud server required. All sample financial data is **fictional/demo**.
+> **MVP prototype with real local CRUD functionality.** A responsive React/TypeScript UI paired with an experimental local Rust Axum/SQLite backend (Python fallback retained). No Codex API key, external AI API, bank API, or cloud server required. All sample financial data is **fictional/demo**.
 
 **Figma design:** https://www.figma.com/design/MzDq8rYFLNJx4vaTOIYTJB
+
+## Rust backend trial (new default for this version)
+
+Rust might reduce backend overhead, but the benefit is unproven for this personal application. The existing Python backend remains as fallback, not deleted.
+
+Prerequisites: Rust stable via rustup, Node.js 20.19+ or 22.12+ and npm.
+
+Open PowerShell, in the cloned repository:
+
+~~~powershell
+cd backend-rust
+cargo run
+~~~
+
+In a SECOND terminal, from the repository root:
+
+~~~powershell
+cd frontend
+npm install
+npm run dev
+~~~
+
+Open http://127.0.0.1:5173 . The Rust API serves only http://127.0.0.1:8000 and stores SQLite in backend-rust/data/pennyglide.sqlite3 . Do not start both Python and Rust backends on port 8000 at the same time.
+
+You can test Rust locally with:
+
+~~~powershell
+cd backend-rust
+cargo fmt --check
+cargo test
+~~~
+
+NOTE: This chat did NOT run npm install, cargo build, cargo test, or the browser UI. If either build fails, share the exact terminal error. The original Python instructions below remain as a fallback path.
+
+### Design-to-code changes
+
+- Original Pennyglide logo, navigation icons and lightweight Figma material SVGs are local assets under frontend/public/figma . No expiring Figma URLs at runtime.
+- Figma-matched desktop Overview, Transactions, Purchase simulator, Savings goals and Reports; interactive cards, drawers and theme wave transition.
+- iPhone 15 Plus hierarchy: spendable balance, financial wellness and review pulse, monthly spending, savings goal, and bottom tabs.
+- SVG noise exports measured at over 1MB were omitted; a compact original card-grain export is reused for performance.
+- Gmail OAuth and actual Mandiri email sync remain unavailable; user data shown is demo-only.
+
 
 ## What works now
 
@@ -23,10 +65,10 @@
 
 ## Prerequisites
 
-- Python **3.11+**, Node.js **20.19+ or 22.12+**, npm
+- Python **3.11+** for the fallback, Node.js **20.19+ or 22.12+**, npm
 - Internet once when installing packages locally via `pip` / `npm`
 
-## Run on Windows (PowerShell)
+## Legacy Python backend (optional fallback) — Windows PowerShell
 
 Open two terminal windows in your cloned repository.
 
@@ -52,7 +94,7 @@ npm run dev
 
 Open **http://127.0.0.1:5173** in your browser. The SQLite database is created automatically under `backend/data/` when you start the API. **Keep both terminals open**.
 
-## Run on macOS / Linux
+## Legacy Python backend — macOS / Linux
 
 ```bash
 cd backend
@@ -83,7 +125,7 @@ pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
-To build the frontend:
+To build the frontend locally after npm install:
 
 ```bash
 cd frontend
@@ -97,7 +139,7 @@ POST to `http://127.0.0.1:8000/api/notifications/demo` (you can use `/docs`) wit
 ```json
 {
   "source_id": "fictional-message-001",
-  "subject": "Transaksi QRIS berhasil",
+  "subject": "Mandiri: Transaksi QRIS berhasil",
   "body": "Merchant: Kopi Tuku\nPembayaran QRIS Rp 42.000"
 }
 ```
@@ -108,7 +150,7 @@ This is a **fictional test notification**, not a verified Mandiri email template
 
 The API should remain bound to `127.0.0.1`, not `0.0.0.0`; there is **no authentication** because this MVP is designed for one user on their own machine. Avoid exposing its port to your LAN or the internet. Do not commit bank statements, passwords, OAuth client secrets, or token files. `.gitignore` excludes the local SQLite file and environment secrets.
 
-To reset demo data: stop the API, delete `backend/data/pennyglide.sqlite3`, then restart the API. Local changes will be deleted.
+To reset Python demo data: stop Python, delete `backend/data/pennyglide.sqlite3`, then restart the API. Local changes will be deleted.
 
 ### Planned Gmail integration
 

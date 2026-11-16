@@ -23,3 +23,7 @@ token.json
 .DS_Store
 .vscode/
 .idea/
+
+# Rust local build and private data
+backend-rust/target/
+backend-rust/data/
