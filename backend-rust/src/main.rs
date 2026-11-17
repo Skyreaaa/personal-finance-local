@@ -1,6 +1,6 @@
-mod gmail;
 //! Pennyglide local-first Rust API.
 //! Runs on loopback; Gmail integration is opt-in and requires user OAuth consent.
+mod gmail;
 use axum::{
     extract::{Path, Query, State},
     http::{header, Method, StatusCode},
@@ -134,7 +134,11 @@ fn breakdown(txs: &[Transaction]) -> (BTreeMap<String,i64>,BTreeMap<String,i64>)
     (categories,methods)
 }
 
-async fn health() -> Json<Value> { Json(json!({"ok":true,"mode":"local-demo","backend":"rust"})) }
+async fn health(State(s):State<AppState>) -> ApiResult<Json<Value>> {
+    let db=lock(&s)?;
+    let mode=setting(&db,"data_mode")?.unwrap_or_else(||"demo".into());
+    Ok(Json(json!({"ok":true,"mode":format!("local-{mode}"),"backend":"rust"})))
+}
 async fn dashboard(State(s):State<AppState>) -> ApiResult<Json<Value>> {
     let gmail_status=gmail::summary(&s).await;
     let db=lock(&s)?;
@@ -420,7 +424,7 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         .layer(cors).with_state(state);
     let addr=SocketAddr::from(([127,0,0,1],9998));
     let listener=tokio::net::TcpListener::bind(addr).await?;
-    println!("Pennyglide Rust API at http://{addr} (demo mode; local only)");
+    println!("Pennyglide Rust API at http://{addr} (local-first; Gmail opt-in)");
     axum::serve(listener,router).await?;
     Ok(())
 }

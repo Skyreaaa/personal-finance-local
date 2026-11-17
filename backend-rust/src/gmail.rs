@@ -48,7 +48,7 @@ struct GoogleToken {
     scope: Option<String>,
 }
 #[derive(Deserialize)]
-struct OAuthCallback {code: Option<String>, state: Option<String>, error: Option<String>}
+pub(crate) struct OAuthCallback {code: Option<String>, state: Option<String>, error: Option<String>}
 #[derive(Deserialize)]
 struct MessageList {messages: Option<Vec<MessageId>>, #[serde(rename="nextPageToken")] next_page_token: Option<String>}
 #[derive(Deserialize)]

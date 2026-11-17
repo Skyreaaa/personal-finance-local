@@ -4,7 +4,7 @@ import { flushSync } from 'react-dom';
 import {
   Activity, ArrowRight, BarChart3, Check,
   ChevronRight, CircleHelp, CreditCard, Home, Menu, Moon, Plus, RefreshCw,
-  ShieldCheck, Sun, Target, X,
+  Sun, Target, X,
 } from 'lucide-react';
 import { api } from './api';
 import type { Dashboard, Drawer, GmailCandidate, GmailStatus, Goal, Page, Report, Scenario, Simulation, Transaction } from './types';
