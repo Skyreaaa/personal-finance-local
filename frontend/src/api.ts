@@ -21,6 +21,7 @@ export const api = {
   gmailConnect: () => request<{ authorization_url: string }>('/gmail/connect', { method: 'POST' }),
   gmailDisconnect: () => request<{ ok: boolean }>('/gmail/disconnect', { method: 'POST' }),
   gmailSync: () => request<GmailSyncSummary>('/gmail/sync', { method: 'POST' }),
+  gmailReprocessWeek: () => request<GmailSyncSummary>('/gmail/sync?days=7&reprocess=true', { method: 'POST' }),
   gmailCandidates: () => request<GmailCandidate[]>('/gmail/candidates'),
   gmailApprove: (id: number, category: string) => request<{ ok: boolean }>('/gmail/candidates/' + id + '/approve', { method: 'POST', body: JSON.stringify({ category }) }),
   gmailReject: (id: number) => request<{ ok: boolean }>('/gmail/candidates/' + id + '/reject', { method: 'POST' }),

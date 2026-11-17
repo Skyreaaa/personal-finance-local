@@ -1,0 +1,178 @@
+//! Conservative extraction of Mandiri notification candidates from Gmail MIME.
+//! Never persist raw email bodies, account numbers, reference numbers or customer PAN.
+use crate::{parse_idr_amount, ParsedNotification};
+use chrono::NaiveDate;
+use regex::Regex;
+use scraper::Html;
+use serde_json::Value;
+
+fn decoded_part(part: &Value) -> Option<String> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let encoded=part.get("body")?.get("data")?.as_str()?;
+    let decoded=URL_SAFE_NO_PAD.decode(encoded.trim_end_matches('=')).ok()?;
+    if decoded.len()>100_000{return None}
+    Some(String::from_utf8_lossy(&decoded).chars().take(25_000).collect())
+}
+fn html_as_text(html:&str)->String{
+    let doc=Html::parse_document(html);
+    let mut output=String::with_capacity(html.len().min(24_000));
+    for node in doc.root_element().descendants() {
+        if let Some(element)=node.value().as_element(){
+            if matches!(element.name(),"p"|"div"|"br"|"tr"|"td"|"th"|"li"|"h1"|"h2"|"h3"|"section"){
+                output.push('\n');
+            }
+        }
+        if let Some(text)=node.value().as_text(){
+            if node.ancestors().any(|ancestor|ancestor.value().as_element().is_some_and(
+                |el|matches!(el.name(),"style"|"script"|"noscript"|"svg"))){continue}
+            output.push_str(text);
+        }
+    }
+    output.lines().map(str::trim).filter(|line|!line.is_empty())
+        .collect::<Vec<_>>().join("\n").chars().take(25_000).collect()
+}
+/// Prefer plain text first, but test HTML too if plain text lacks transaction details.
+pub fn message_text_variants(message:&Value)->Vec<String>{
+    fn collect(part:&Value,depth:usize,items:&mut Vec<(bool,String)>){
+        if depth>8 || items.len()>=10{return}
+        let mime=part.get("mimeType").and_then(Value::as_str).unwrap_or("");
+        if mime.eq_ignore_ascii_case("text/plain"){
+            if let Some(text)=decoded_part(part){items.push((true,text))}
+        }else if mime.eq_ignore_ascii_case("text/html"){
+            if let Some(text)=decoded_part(part){items.push((false,html_as_text(&text)))}
+        }
+        if let Some(children)=part.get("parts").and_then(Value::as_array){
+            for child in children{collect(child,depth+1,items)}
+        }
+    }
+    let mut parts=Vec::new();
+    if let Some(payload)=message.get("payload"){collect(payload,0,&mut parts)}
+    parts.sort_by_key(|item|!item.0);
+    parts.into_iter().map(|(_,v)|v).filter(|s|!s.trim().is_empty()).collect()
+}
+
+fn field(lines:&[&str],names:&[&str])->Option<String>{
+    for name in names{
+        for (i,line) in lines.iter().enumerate(){
+            let line=line.trim();
+            if line.eq_ignore_ascii_case(name)||line.eq_ignore_ascii_case(&format!("{name}:")){
+                let value=lines.get(i+1)?.trim();
+                if !value.is_empty(){return Some(value.to_owned())}
+            }
+            if line.len()<=name.len() || !line.is_char_boundary(name.len()) {continue}
+            let Some(prefix)=line.get(..name.len()) else {continue};
+            if !prefix.eq_ignore_ascii_case(name){continue}
+            let rest=line[name.len()..].trim_start();
+            if let Some(value)=rest.strip_prefix(':'){
+                let value=value.trim();
+                if !value.is_empty(){return Some(value.to_owned())}
+            }
+        }
+    }
+    None
+}
+fn numeric_rupiah(field_value:&str)->Option<i64>{
+    let re=Regex::new(r"(?i)(?:Rp\.?|IDR)\s*([0-9][0-9.,]*)").ok()?;
+    let raw=re.captures(field_value)?.get(1)?.as_str();
+    parse_idr_amount(raw)
+}
+pub fn parse_mandiri(subject:&str,text:&str)->Option<(ParsedNotification,Option<String>)>{
+    let subj=subject.to_lowercase();
+    let normalized=text.replace('\r',"\n").replace('\u{a0}'," ");
+    let lines=normalized.lines().map(str::trim).filter(|s|!s.is_empty()).collect::<Vec<_>>();
+    let lower=normalized.to_lowercase();
+    // Trust is established separately by the verified From-address allowlist.
+    // Marketing notices or transfers with ambiguous status must not enter the ledger.
+    if !subj.contains("berhasil") && !lower.contains("pembayaran berhasil"){return None}
+    let qris=(subj.contains("pembayaran") && (lower.contains("dengan qr")||lower.contains("qris")))
+        ||subj.contains("qris");
+    let transfer=subj.contains("transfer") && (subj.contains("berhasil")||lower.contains("berhasil"));
+    if !qris&&!transfer{return None}
+    let merchant=field(&lines,&["Nama Penerima","Penerima","Nama Merchant","Merchant","Tujuan Transfer"])?;
+    let merchant=merchant.trim();
+    if !(2..=130).contains(&merchant.chars().count()) ||
+        merchant.chars().all(|c|c.is_ascii_digit()) ||
+        merchant.to_lowercase().starts_with("no.") ||
+        Regex::new(r"[0-9]{8,}").ok()?.is_match(merchant){return None}
+    let amount_text=field(&lines,&["Nominal Transaksi","Nominal Transfer","Jumlah Transfer",
+        "Jumlah Pembayaran","Total Pembayaran","Nominal","Jumlah"])?;
+    let amount=numeric_rupiah(&amount_text)?;
+    let date=field(&lines,&["Tanggal Transaksi","Tanggal"]).and_then(|text|{
+        ["%d %b %Y","%d %B %Y","%d-%m-%Y","%Y-%m-%d"]
+            .iter().find_map(|fmt|NaiveDate::parse_from_str(text.trim(),fmt).ok())
+            .map(|d|d.to_string())
+    });
+    let incoming=subj.contains("dana masuk")||subj.contains("transfer masuk");
+    let category=if incoming{"Income"}
+        else if merchant.to_lowercase().contains("parkir"){"Parking"}
+        else {"Uncategorized"};
+    let parsed=ParsedNotification{
+        merchant:merchant.into(),amount,
+        kind:if incoming{"income"}else{"expense"}.into(),
+        method:if qris{"QRIS"}else{"Transfer"}.into(),
+        category:category.into(),
+        needs_review:true,
+        description:"Unverified Gmail candidate; user confirmation required".into(),
+    };
+    Some((parsed,date))
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use serde_json::json;
+    fn mime(mime:&str,body:&str)->Value{
+        json!({"payload":{"mimeType":mime,"body":{"data":URL_SAFE_NO_PAD.encode(body)}}})
+    }
+    #[test]
+    fn qris_html_table_parses_nominal_date_and_parking_suggestion(){
+        let html="<html><head><style>p{color:red}</style></head><body><h3>Pembayaran Berhasil</h3>\
+          <p>Berikut adalah detail transaksi Anda dengan QR:</p><table>\
+          <tr><td>Penerima</td><td>PARKIR PLAZA CONTOH</td></tr>\
+          <tr><td>Tanggal</td><td>12 Nov 2026</td></tr>\
+          <tr><td>Jam</td><td>10:19:56 WIB</td></tr>\
+          <tr><td>Nominal Transaksi</td><td>Rp 3.000,00</td></tr>\
+          <tr><td>No. Referensi</td><td>ANONYMIZED</td></tr></table></body></html>";
+        let bodies=message_text_variants(&mime("text/html",html));
+        assert_eq!(bodies.len(),1);
+        assert!(!bodies[0].contains("color:red"));
+        let (p,date)=parse_mandiri("Pembayaran Berhasil",&bodies[0]).unwrap();
+        assert_eq!(p.amount,3000);
+        assert_eq!(p.merchant,"PARKIR PLAZA CONTOH");
+        assert_eq!(p.method,"QRIS");
+        assert_eq!(p.category,"Parking");
+        assert_eq!(p.kind,"expense");
+        assert!(p.needs_review);
+        assert_eq!(date.as_deref(),Some("2026-11-12"));
+        assert!(!p.description.contains("ANONYMIZED"));
+    }
+    #[test]
+    fn plain_text_separate_labels_parse_transfer(){
+        let text="Transfer dengan BI Fast Berhasil\nPenerima\nPEMILIK CONTOH\n\
+                  Tanggal\n16 Nov 2026\nNominal Transaksi\nRp 50.000,00";
+        let (p,date)=parse_mandiri("Transfer dengan BI Fast Berhasil",text).unwrap();
+        assert_eq!(p.method,"Transfer");assert_eq!(p.amount,50_000);
+        assert_eq!(date.as_deref(),Some("2026-11-16"));
+    }
+    #[test]
+    fn reject_malformed_or_ambiguous_financial_emails(){
+        assert!(parse_mandiri("Promo Berhasil","Penerima\nTOKO\nNominal Transaksi\nRp 30.000,00").is_none());
+        assert!(parse_mandiri("Pembayaran Berhasil","Nominal Transaksi\nRp 30.000,00").is_none());
+        assert!(parse_mandiri("Pembayaran Berhasil","Penerima\nTOKO\nNominal Transaksi\nRp 3.000,50\nDengan QR").is_none());
+        assert!(parse_mandiri("Transfer Berhasil","Penerima\nTOKO\nNominal Transaksi\nRp 3.00,00").is_none());
+        // Do not store a candidate recipient that looks like an account/PAN identifier.
+        assert!(parse_mandiri("Transfer Berhasil","Penerima\nNAMA 123456789012\nNominal Transaksi\nRp 3.000,00").is_none());
+    }
+    #[test]
+    fn mime_alternative_tries_html_when_plain_text_is_unusable(){
+        let email=json!({"payload":{"mimeType":"multipart/alternative","parts":[
+            {"mimeType":"text/plain","body":{"data":URL_SAFE_NO_PAD.encode("Bank notice")}},
+            {"mimeType":"text/html","body":{"data":URL_SAFE_NO_PAD.encode(
+                "<p>Pembayaran Berhasil</p><p>dengan QR</p><p>Penerima</p><p>TOKO CONTOH</p><p>Nominal Transaksi</p><p>Rp 4.000,00</p>")}}
+        ]}});
+        let variants=message_text_variants(&email);
+        assert_eq!(variants.len(),2);
+        assert!(parse_mandiri("Pembayaran Berhasil",&variants[0]).is_none());
+        assert_eq!(parse_mandiri("Pembayaran Berhasil",&variants[1]).unwrap().0.amount,4000);
+    }
+}

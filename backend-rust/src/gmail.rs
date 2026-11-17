@@ -1,6 +1,7 @@
 //! Gmail OAuth / candidate import for a single-user, Windows local-first application.
 //! No mailbox bodies or OAuth tokens are stored in SQLite; tokens use Windows Credential Manager.
-use crate::{lock, invalid, not_found, parse_notification, ApiError, ApiResult, AppState};
+use crate::{lock, invalid, not_found, ApiError, ApiResult, AppState};
+use crate::mandiri::{message_text_variants, parse_mandiri};
 use axum::{extract::{Path, Query, State}, http::StatusCode, response::Redirect, Json};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{TimeZone, Utc};
@@ -64,7 +65,7 @@ struct Profile {#[serde(rename="emailAddress")] email_address: Option<String>}
 #[derive(Deserialize)]
 pub struct ApproveInput {category: String}
 #[derive(Serialize)]
-pub struct SyncSummary { scanned: usize, pending_added: usize, skipped: usize, duplicates: usize, truncated: bool }
+pub struct SyncSummary { scanned: usize, reprocessed: usize, pending_added: usize, skipped: usize, duplicates: usize, truncated: bool }
 fn problem(status: StatusCode, message: impl Into<String>) -> ApiError {ApiError(status,message.into())}
 fn ensure_personal_database(state:&AppState)->ApiResult<()>{
     let db=lock(state)?;
@@ -252,20 +253,14 @@ fn header<'a>(message:&'a Value,key:&str)->Option<&'a str>{
         .iter().find(|h|h.get("name").and_then(Value::as_str).is_some_and(|name|name.eq_ignore_ascii_case(key)))?
         .get("value")?.as_str()
 }
-fn plaintext(message:&Value)->Option<String>{
-    fn recur(v:&Value,depth:usize)->Option<String>{
-        if depth>8{return None}
-        let mime=v.get("mimeType").and_then(Value::as_str).unwrap_or("");
-        if mime.eq_ignore_ascii_case("text/plain"){
-            let b=v.get("body")?.get("data")?.as_str()?;
-            let decoded=URL_SAFE_NO_PAD.decode(b.trim_end_matches('=')).ok()?;
-            return Some(String::from_utf8_lossy(&decoded).chars().take(15000).collect());
-        }
-        let parts=v.get("parts").and_then(Value::as_array)?;
-        for part in parts{if let Some(text)=recur(part,depth+1){return Some(text)}}
-        None
+// Candidates are re-evaluated only on an explicit opt-in retry. Previously
+// confirmed/rejected messages must never return as new candidates.
+fn should_fetch(status:Option<&str>,candidate_exists:bool,reprocess:bool)->bool {
+    match status {
+        None=>true,
+        Some("sender_rejected")=>false,
+        Some(_)=>reprocess && !candidate_exists,
     }
-    recur(message.get("payload")?,0)
 }
 // Google can include an actionable reason in a JSON error. Never expose the raw
 // response body: it could contain mailbox details or other private metadata.
@@ -305,7 +300,9 @@ async fn gmail_get(service:&GmailService,token:&str,url:&str,query:Vec<(&str,Str
     }
     response.json().await.map_err(|_|problem(StatusCode::BAD_GATEWAY,"Could not decode Gmail response"))
 }
-pub async fn sync_inner(state:&AppState)->ApiResult<SyncSummary>{
+pub async fn sync_inner(state:&AppState, days:u16, reprocess:bool)->ApiResult<SyncSummary>{
+    if days!=7 && days!=90 {return Err(invalid("Gmail window must be 7 or 90 days"))}
+    if reprocess && days!=7 {return Err(invalid("Reprocessing is only available for the last 7 days"))}
     ensure_personal_database(state)?;
     if state.gmail.senders.is_empty(){return Err(invalid("Configure PENNYGLIDE_GMAIL_SENDERS before syncing"))}
     if state.gmail.client.is_none(){return Err(invalid("Google OAuth credentials not configured"))}
@@ -313,9 +310,9 @@ pub async fn sync_inner(state:&AppState)->ApiResult<SyncSummary>{
         .map_err(|_|problem(StatusCode::CONFLICT,"Gmail sync is already running"))?;
     let token=state.gmail.authorized_token().await?;
     let filters=state.gmail.senders.iter().map(|s|format!("from:{s}")).collect::<Vec<_>>().join(" ");
-    let query=format!("{{{filters}}} newer_than:90d");
+    let query=format!("{{{filters}}} newer_than:{days}d");
     let mut cursor:Option<String>=None;
-    let mut result=SyncSummary{scanned:0,pending_added:0,skipped:0,duplicates:0,truncated:false};
+    let mut result=SyncSummary{scanned:0,reprocessed:0,pending_added:0,skipped:0,duplicates:0,truncated:false};
     for page in 0..MAX_PAGES {
         let mut q=vec![("q",query.clone()),("maxResults",MAX_PER_PAGE.to_string())];
         if let Some(value)=&cursor{q.push(("pageToken",value.clone()))}
@@ -325,11 +322,18 @@ pub async fn sync_inner(state:&AppState)->ApiResult<SyncSummary>{
             .map_err(|_|problem(StatusCode::BAD_GATEWAY,"Invalid Gmail message listing"))?;
         for item in ids.messages.unwrap_or_default() {
             if item.id.len()>150 || !item.id.chars().all(|c|c.is_ascii_hexdigit()) {result.skipped+=1;continue}
-            let seen={
+            let (previous_status,candidate_exists)={
                 let db=lock(state)?;
-                db.query_row("SELECT 1 FROM gmail_seen WHERE email_id=?1",[&item.id],|r|r.get::<_,i64>(0)).optional()?.is_some()
+                let previous=db.query_row("SELECT status FROM gmail_seen WHERE email_id=?1",
+                    [&item.id],|r|r.get::<_,String>(0)).optional()?;
+                let candidate=db.query_row("SELECT 1 FROM gmail_candidates WHERE email_id=?1",
+                    [&item.id],|r|r.get::<_,i64>(0)).optional()?.is_some();
+                (previous,candidate)
             };
-            if seen{result.duplicates+=1;continue}
+            if !should_fetch(previous_status.as_deref(),candidate_exists,reprocess) {
+                result.duplicates+=1;continue
+            }
+            if previous_status.is_some(){result.reprocessed+=1}
             let full=gmail_get(&state.gmail,&token,
                 &format!("https://gmail.googleapis.com/gmail/v1/users/me/messages/{}",item.id),
                 vec![("format","full".into())]).await?;
@@ -337,23 +341,28 @@ pub async fn sync_inner(state:&AppState)->ApiResult<SyncSummary>{
             let sender=header(&full,"From").and_then(sender_from_header);
             let trusted=sender.as_deref().is_some_and(|s|state.gmail.senders.iter().any(|x|x==s));
             let subject=header(&full,"Subject").unwrap_or_default();
-            let body=plaintext(&full);
-            let parsed=if trusted {body.as_deref().and_then(|b|parse_notification(subject,b))}else{None};
+            let parsed=if trusted{
+                message_text_variants(&full).iter().find_map(|body|parse_mandiri(subject,body))
+            }else{None};
             let millis=full.get("internalDate").and_then(Value::as_str).and_then(|s|s.parse::<i64>().ok()).unwrap_or(0);
-            let day=Utc.timestamp_millis_opt(millis).single()
+            let received_date=Utc.timestamp_millis_opt(millis).single()
                 .map(|d|d.with_timezone(&chrono::FixedOffset::east_opt(7*3600).expect("fixed offset")).date_naive().to_string())
                 .unwrap_or_else(||Utc::now().date_naive().to_string());
             {
                 let db=lock(state)?;
-                // Mark seen and store only structured fields, never the email content.
+                // One transaction candidate at most per Gmail message, with no stored email body.
                 let tr=db.unchecked_transaction()?;
-                if let Some(p)=parsed{
-                    tr.execute("INSERT OR IGNORE INTO gmail_candidates(email_id,date,merchant,amount,kind,method,category,status) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending')",
+                let mut stored_status=if trusted{"unparsed"}else{"sender_rejected"};
+                if let Some((p,date))=parsed{
+                    let day=date.unwrap_or(received_date);
+                    let added=tr.execute(
+                        "INSERT OR IGNORE INTO gmail_candidates(email_id,date,merchant,amount,kind,method,category,status) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending')",
                         params![item.id,day,p.merchant,p.amount,p.kind,p.method,p.category])?;
-                    result.pending_added+=1;
+                    if added>0{result.pending_added+=1}
+                    stored_status="candidate";
                 }else{result.skipped+=1}
-                tr.execute("INSERT OR IGNORE INTO gmail_seen(email_id,status) VALUES(?1,?2)",
-                    params![item.id,if trusted {"processed"}else{"sender_rejected"}])?;
+                tr.execute("INSERT INTO gmail_seen(email_id,status) VALUES(?1,?2)                     ON CONFLICT(email_id) DO UPDATE SET status=excluded.status",
+                    params![item.id,stored_status])?;
                 tr.commit()?;
             }
         }
@@ -369,8 +378,10 @@ pub async fn sync_inner(state:&AppState)->ApiResult<SyncSummary>{
     *state.gmail.last_error.lock().await=None;
     Ok(result)
 }
-pub async fn sync(State(state):State<AppState>)->ApiResult<Json<SyncSummary>>{
-    let result=sync_inner(&state).await;
+#[derive(Deserialize,Default)]
+pub struct SyncOptions {days:Option<u16>,reprocess:Option<bool>}
+pub async fn sync(State(state):State<AppState>,Query(options):Query<SyncOptions>)->ApiResult<Json<SyncSummary>>{
+    let result=sync_inner(&state,options.days.unwrap_or(90),options.reprocess.unwrap_or(false)).await;
     if let Err(e)=&result{*state.gmail.last_error.lock().await=Some(e.1.clone());}
     result.map(Json)
 }
@@ -419,7 +430,7 @@ pub fn spawn_poll(state:AppState){
             ticker.tick().await;
             if ensure_personal_database(&state).is_err()||state.gmail.client.is_none()||state.gmail.senders.is_empty(){continue}
             if load_refresh().await.is_none(){continue}
-            if let Err(error)=sync_inner(&state).await{
+            if let Err(error)=sync_inner(&state,90,false).await{
                 *state.gmail.last_error.lock().await=Some(error.1);
             }
         }
@@ -471,8 +482,13 @@ mod tests{
         assert!(sender_from_header("Bank <bad> ").is_none());
     }
     #[test]
-    fn plain_text_parser_ignores_absent_mime_parts(){
-        let message=json!({"payload":{"mimeType":"text/html","body":{"data":"abc"}}});
-        assert!(plaintext(&message).is_none());
+    fn reprocess_never_duplicates_approved_or_rejected_transactions(){
+        assert!(!should_fetch(Some("candidate"),true,true));
+        assert!(!should_fetch(Some("processed"),true,true));
+        assert!(!should_fetch(Some("sender_rejected"),false,true));
+        assert!(should_fetch(Some("processed"),false,true));
+        assert!(should_fetch(Some("unparsed"),false,true));
+        assert!(!should_fetch(Some("unparsed"),false,false));
+        assert!(should_fetch(None,false,false));
     }
 }

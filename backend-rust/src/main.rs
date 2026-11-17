@@ -1,6 +1,7 @@
 //! Pennyglide local-first Rust API.
 //! Runs on loopback; Gmail integration is opt-in and requires user OAuth consent.
 mod gmail;
+mod mandiri;
 use axum::{
     extract::{Path, Query, State},
     http::{header, Method, StatusCode},

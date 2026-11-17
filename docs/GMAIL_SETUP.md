@@ -72,7 +72,14 @@ with Google OAuth; complete consent at Google's website.
 After redirect, choose Scan Gmail now. The backend polls every 3 minutes after you
 have authorized Gmail and configured real sender addresses; there is no first-run
 background scan before consent. It scans up to 500 recent matching messages per run
-and returns a truncated warning if the limit is reached. Scans cover the last 90 days.
+and returns a truncated warning if the limit is reached. Normal scans cover the last 90 days.
+
+If old bank emails show as duplicates but there are no candidates, choose
+**Reprocess last 7 days** in Data sources. This explicit action reads up to 500 matching
+emails in the last seven days again, including messages an older parser marked seen.
+It never resets, deletes or re-adds approved/rejected candidates; email IDs remain
+deduplicated. The summary reports scanned, reprocessed, added, skipped and duplicates.
+Do not assume a successful scan proves all bank transactions are represented.
 
 ## 4. Review and confirm
 
@@ -80,10 +87,19 @@ Review recipient, amount, date, transaction kind, method and category in the EMA
 drawer. Confirm & add stores a local transaction, or Ignore rejects the candidate.
 Neither action changes the user's bank balance. No full Gmail body is kept locally.
 
-The current parser is deliberately conservative: it expects a bank name, successful
-transaction wording, a rupiah amount and explicit Penerima: or Merchant: field in
-text/plain. Other email formats are skipped and counted, not falsely reported as
-fully imported. Validate against redacted examples from your own bank emails later.
+The Gmail parser is conservative. It first checks exact sender address allowlisting,
+then supports MIME text/plain and text/html bank notifications. Currently supported
+candidate formats include QRIS Pembayaran Berhasil with separate Penerima,
+Nominal Transaksi and Tanggal fields, and transfer success notifications with
+an explicit recipient and nominal. Rp 3.000,00 means Rp 3,000 (not 300,000).
+Merchant names containing parkir get an unverified Parking suggestion; all
+candidates still require your approval.
+
+Other notification formats are skipped and counted; Gmail message IDs may be marked
+seen even when a format was unsupported. Reprocess last 7 days intentionally retries
+such historical messages without reimporting previously reviewed candidates.
+The app never stores full email HTML, account/PAN/reference fields or OAuth tokens
+in the SQLite transaction ledger. Real-world coverage is not yet verified.
 
 ## 5. Disconnect / troubleshooting
 
@@ -97,7 +113,9 @@ use https://myaccount.google.com/connections .
   JSON, and restart the Rust API after replacing it.
 - Sender filter missing: set real sender addresses in .env, restart Rust.
 - Token expired: reconnect, especially when OAuth is in Testing mode.
-- No candidates: review sender allowlist, skipped count, message format and plaintext.
+- No candidates: use Reprocess last 7 days to retry emails an old parser skipped.
+  Check skipped and reprocessed counts, sender filter, MIME format and whether the
+  notification includes unambiguous nominal and recipient fields.
 - Local frontend port is 9999; Rust API and OAuth callback port are 9998.
 
 Local API endpoints: GET /api/gmail/status; POST /api/gmail/connect;

@@ -12,7 +12,7 @@ import type { Dashboard, Drawer, GmailCandidate, GmailStatus, Goal, Page, Report
 const currency = (n: number) => `Rp ${new Intl.NumberFormat('id-ID', { maximumFractionDigits: 0 }).format(n)}`;
 const compact = (n: number) => n >= 1_000_000 ? `Rp ${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}m` : currency(n);
 const monthLabel = (value: string) => /^\d{4}-\d{2}$/.test(value) ? new Intl.DateTimeFormat('en-US', { month: 'short' }).format(new Date(Number(value.slice(0, 4)), Number(value.slice(5)) - 1, 1)).toUpperCase() : value.slice(0, 3).toUpperCase();
-const categoryOptions = ['Food & drinks', 'Groceries', 'Transport', 'Subscriptions', 'Membership', 'Shopping', 'Bills', 'Utilities', 'Income', 'Transfer', 'Other'];
+const categoryOptions = ['Food & drinks', 'Groceries', 'Transport', 'Parking', 'Subscriptions', 'Membership', 'Shopping', 'Bills', 'Utilities', 'Income', 'Transfer', 'Other'];
 const nav: { page: Page; icon: typeof Home; short: string }[] = [
   { page: 'Dashboard', icon: Home, short: 'Home' },
   { page: 'Transactions', icon: Activity, short: 'Activity' },
@@ -239,15 +239,17 @@ export default function App() {
       window.location.assign(response.authorization_url);
     } catch (e) {setError((e as Error).message);setGmailBusy(false);}
   }
-  async function gmailSync() {
+  async function gmailSync(reprocessWeek = false) {
     if (gmailBusy) return;
     setGmailBusy(true);setError('');
     try {
-      const result = await api.gmailSync();
+      const result = reprocessWeek ? await api.gmailReprocessWeek() : await api.gmailSync();
       await refreshGmail();
-      setNotice('Gmail: ' + result.pending_added + ' candidates, ' + result.skipped +
-        ' skipped, ' + result.duplicates + ' duplicates' + (result.truncated ? ' (scan limit reached)' : '') + '.');
-      window.setTimeout(()=>setNotice(''),7000);
+      setNotice('Gmail: ' + result.scanned + ' scanned, ' + (result.reprocessed ?? 0) +
+        ' reprocessed, ' + result.pending_added + ' new candidates, ' +
+        result.skipped + ' skipped, ' + result.duplicates + ' duplicates' +
+        (result.truncated ? ' (scan limit reached)' : '') + '.');
+      window.setTimeout(()=>setNotice(''),9000);
     } catch(e){setError((e as Error).message);}
     finally {setGmailBusy(false);}
   }
@@ -257,7 +259,7 @@ export default function App() {
     try {
       if (action==='approve') {
         const candidate=gmailCandidates.find(item=>item.id===id);
-        const category=gmailChoices[id] || (candidate?.kind==='income' ? 'Income' : '');
+        const category=gmailChoices[id] || (candidate?.category && candidate.category !== 'Uncategorized' && categoryOptions.includes(candidate.category) ? candidate.category : candidate?.kind==='income' ? 'Income' : '');
         if (!category){setError('Choose a category before confirming the transaction.');return;}
         await api.gmailApprove(id,category);
       } else {await api.gmailReject(id);}
@@ -489,6 +491,7 @@ export default function App() {
         {gmailStatus?.connected && <>
           <div className="gmail-actions">
             <button className="primary" disabled={gmailBusy || !gmailStatus.senders_configured || !gmailStatus.personal_mode} onClick={() => void gmailSync()}>Scan Gmail now <RefreshCw size={16}/></button>
+            <button className="secondary" disabled={gmailBusy || !gmailStatus.senders_configured || !gmailStatus.personal_mode} onClick={() => void gmailSync(true)}>Reprocess last 7 days</button>
             <button className="secondary" disabled={gmailBusy} onClick={() => void gmailDisconnect()}>Disconnect Gmail</button>
           </div>
           {!gmailStatus.senders_configured && <p className="gmail-help">Add the actual bank sender address(es) to PENNYGLIDE_GMAIL_SENDERS in backend-rust/.env and restart Rust. Never guess a sender domain.</p>}
@@ -503,7 +506,7 @@ export default function App() {
               <b>{candidate.kind==='expense' ? '−' : '+'}{currency(candidate.amount)}</b>
             </div>
             <label>Category
-              <select value={gmailChoices[candidate.id] || (candidate.kind==='income' ? 'Income' : '')}
+              <select value={gmailChoices[candidate.id] || (candidate.category !== 'Uncategorized' && categoryOptions.includes(candidate.category) ? candidate.category : candidate.kind==='income' ? 'Income' : '')}
                 onChange={e=>setGmailChoices(prev=>({...prev,[candidate.id]:e.target.value}))}
                 disabled={gmailBusy}>
                 <option value="" disabled>Select a category</option>
@@ -511,7 +514,7 @@ export default function App() {
               </select>
             </label>
             <div className="gmail-actions">
-              <button className="primary" disabled={gmailBusy || !(gmailChoices[candidate.id] || candidate.kind==='income')} onClick={()=>void gmailDecision(candidate.id,'approve')}>Confirm &amp; add</button>
+              <button className="primary" disabled={gmailBusy || !(gmailChoices[candidate.id] || (candidate.category !== 'Uncategorized' && categoryOptions.includes(candidate.category)) || candidate.kind==='income')} onClick={()=>void gmailDecision(candidate.id,'approve')}>Confirm &amp; add</button>
               <button className="secondary" disabled={gmailBusy} onClick={()=>void gmailDecision(candidate.id,'reject')}>Ignore</button>
             </div>
           </div>)}
