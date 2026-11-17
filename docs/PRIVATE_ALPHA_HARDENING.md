@@ -160,7 +160,16 @@ previously entered synthetic investor records after opt-out.
 - [x] Current pnpm dependency audit returned no advisories.
 - [ ] GitHub Dependabot Alerts are disabled; configure them after
       reviewing account security settings.
-- [ ] Run RustSec/cargo-audit with a current advisory database.
+- [x] Run official RustSec cargo-audit 0.23.0 against backend Cargo.lock
+      and a current 2026-11-17 advisory database.
+- [ ] Fix or explicitly mitigate **7 RustSec advisories** affecting
+      libsqlite3-sys 0.30.1 and zip 4.6.1; 2 unmaintained
+      warnings were also found. See
+      [RustSec/OAuth/Windows validation](RUSTSEC_OAUTH_WINDOWS_VALIDATION_2026-11-17.md).
+- [x] Add synthetic Gmail OAuth PKCE, state, expiry, replay and exact
+      readonly-scope tests (82/82 Rust unit tests passed).
+- [ ] Validate actual OAuth via user-authorized Windows and run patched
+      HTTP end-to-end tests; no real Gmail access was attempted.
 - [ ] Run manual-only Windows CI and actual authorized local
       Windows/OAuth/backup tests; Windows gateway returned HTTP 429.
 - [ ] Approve separate Tauri IPC proof of concept before packaging.

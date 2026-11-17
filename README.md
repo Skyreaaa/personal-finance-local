@@ -208,8 +208,11 @@ The application is NOT yet ready for public SaaS or Windows distribution.
 An audit of all 26 currently reachable commits across three private branches
 scanned 197 historical file versions and found only example OAuth placeholders
 among high-confidence secret patterns. The frontend package audit reported
-no vulnerabilities, but GitHub Dependabot alerts are disabled and RustSec
-must still be verified. A clean Linux frozen pnpm installation and React build now pass after
+no vulnerabilities, but GitHub Dependabot alerts are disabled.
+The official RustSec audit identified **7 security advisories** across
+libsqlite3-sys and zip, plus two unmaintained warnings. These issues
+must be addressed before a public release; see
+[RustSec and OAuth/Windows Validation](docs/RUSTSEC_OAUTH_WINDOWS_VALIDATION_2026-11-17.md). A clean Linux frozen pnpm installation and React build now pass after
 approving only the required esbuild lifecycle script. Windows remains
 untested. A manual-only GitHub Actions workflow defines
 locked Rust/React tests, package advisory checks and a Windows smoke build
