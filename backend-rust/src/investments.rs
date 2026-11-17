@@ -73,8 +73,11 @@ fn choose_broker(db:&Connection,code:&str)->ApiResult<Value>{
     if selected["broker_code"]==broker.code && selected["selected_by_user"]==true {
         return Ok(selected)
     }
-    // This foundation does not yet support trades. Future trade schema must
-    // prevent changing brokerage identity on an account with trades.
+    let trade_count:i64=db.query_row("SELECT COUNT(*) FROM investment_trades",[],|r|r.get(0))?;
+    if trade_count>0 {
+        return Err(ApiError(StatusCode::CONFLICT,
+            "Broker cannot be changed after investment trades were recorded. Reconcile or use a new account.".into()))
+    }
     db.execute(
         "INSERT INTO investment_accounts(id,broker_code,account_type,updated_at) \
          VALUES(1,?1,'personal',?2) \

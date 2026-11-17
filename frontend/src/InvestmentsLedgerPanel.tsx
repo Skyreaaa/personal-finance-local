@@ -1,0 +1,344 @@
+import {useCallback,useEffect,useMemo,useState} from 'react';
+import {ArrowDownToLine,Check,Plus,RefreshCw,Trash2} from 'lucide-react';
+import {api} from './api';
+import type {InvestmentLedger} from './types';
+
+const money=(n:number)=>'Rp '+new Intl.NumberFormat('id-ID',{maximumFractionDigits:0}).format(n);
+const today=()=>{
+  const d=new Date(),pad=(n:number)=>String(n).padStart(2,'0');
+  return String(d.getFullYear())+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate());
+};
+const requestId=()=>crypto.randomUUID();
+type Side='buy'|'sell';
+type Direction='contribution'|'withdrawal';
+type Allocation={participant_id:string;lots:string};
+
+export default function InvestmentsLedgerPanel(){
+  const [ledger,setLedger]=useState<InvestmentLedger|null>(null);
+  const [loading,setLoading]=useState(true);
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState('');
+  const [notice,setNotice]=useState('');
+  const [participantName,setParticipantName]=useState('');
+  const [cashParticipant,setCashParticipant]=useState('');
+  const [cashDirection,setCashDirection]=useState<Direction>('contribution');
+  const [cashAmount,setCashAmount]=useState('');
+  const [cashDate,setCashDate]=useState(today);
+  const [cashNote,setCashNote]=useState('');
+  const [cashKey,setCashKey]=useState(requestId);
+  const [tradeSide,setTradeSide]=useState<Side>('buy');
+  const [tradeTicker,setTradeTicker]=useState('');
+  const [tradeDate,setTradeDate]=useState(today);
+  const [tradeLots,setTradeLots]=useState('');
+  const [tradePrice,setTradePrice]=useState('');
+  const [tradeFee,setTradeFee]=useState('0');
+  const [tradeNote,setTradeNote]=useState('');
+  const [tradeKey,setTradeKey]=useState(requestId);
+  const [allocations,setAllocations]=useState<Allocation[]>([{participant_id:'',lots:''}]);
+  const [quoteTicker,setQuoteTicker]=useState('');
+  const [quotePrice,setQuotePrice]=useState('');
+  const [quoteDate,setQuoteDate]=useState(today);
+  const load=useCallback(async()=>{
+    const next=await api.investmentLedger();
+    setLedger(next);
+    if(next.overview.participants.length){
+      setCashParticipant(prev=>prev||String(next.overview.participants[0].id));
+      setAllocations(prev=>prev.map((row,i)=>({
+        ...row,participant_id:row.participant_id|| (i===0?String(next.overview.participants[0].id):''),
+      })));
+    }
+    return next;
+  },[]);
+  useEffect(()=>{
+    let active=true;
+    void load().catch(e=>{if(active)setError((e as Error).message)})
+      .finally(()=>{if(active)setLoading(false)});
+    return()=>{active=false};
+  },[load]);
+  const participants=ledger?.overview.participants??[];
+  const allocatedLots=allocations.reduce((sum,row)=>sum+(Number(row.lots)||0),0);
+  const lotCount=Number(tradeLots);
+  const allocationValid=Number.isInteger(lotCount)&&lotCount>0&&allocatedLots===lotCount&&
+    allocations.every(a=>a.participant_id!==''&&Number.isInteger(Number(a.lots))&&Number(a.lots)>0)&&
+    new Set(allocations.map(a=>a.participant_id)).size===allocations.length;
+  const tickers=useMemo(()=>Array.from(new Set((ledger?.trades??[]).map(t=>t.ticker))).sort(),[ledger]);
+  const tickerGroups=useMemo(()=>{
+    const groups=new Map<string,{ticker:string;lots:number;cost:number;
+      market:number|null;unrealized:number|null;owners:{name:string;lots:number}[]}>();
+    for(const holding of ledger?.overview.holdings??[]){
+      const group=groups.get(holding.ticker)??{
+        ticker:holding.ticker,lots:0,cost:0,market:0,unrealized:0,owners:[]
+      };
+      group.lots+=holding.lots;group.cost+=holding.cost_basis;
+      group.market=group.market===null||holding.market_value===null?null:
+        group.market+holding.market_value;
+      group.unrealized=group.unrealized===null||holding.unrealized_pnl===null?null:
+        group.unrealized+holding.unrealized_pnl;
+      group.owners.push({name:holding.participant,lots:holding.lots});
+      groups.set(holding.ticker,group);
+    }
+    return Array.from(groups.values()).sort((a,b)=>a.ticker.localeCompare(b.ticker));
+  },[ledger]);
+  async function perform(operation:()=>Promise<unknown>,success:string,after?:()=>void){
+    if(busy)return;
+    setBusy(true);setError('');setNotice('');
+    try{
+      await operation();await load();after?.();setNotice(success);
+    }catch(e){setError((e as Error).message)}
+    finally{setBusy(false)}
+  }
+  const cashValid=!!cashParticipant&&!!cashDate&&Number.isSafeInteger(Number(cashAmount))&&
+    Number(cashAmount)>0&&Number(cashAmount)<=1_000_000_000_000;
+  const tradeValid=participants.length>0&&!!tradeDate&&
+    /^[A-Z0-9]{2,8}$/.test(tradeTicker.trim().toUpperCase())&&
+    Number.isSafeInteger(Number(tradePrice))&&Number(tradePrice)>0&&
+    Number.isSafeInteger(Number(tradeFee))&&Number(tradeFee)>=0&&allocationValid;
+
+  return <section className="investment-ledger-section" aria-label="Internal investment ledger">
+    <header className="investment-ledger-heading">
+      <div><div className="kicker">PORTFOLIO LEDGER · MANUAL INTERNAL RECORDS</div>
+        <h2>Investors &amp; holdings</h2>
+        <p>Separate every investor's virtual cash, lots, cost basis and profit/loss.</p></div>
+      <div className="investment-ledger-actions">
+        <button className="secondary" disabled={busy||loading} onClick={()=>void perform(()=>load(),'Portfolio refreshed.')}>
+          <RefreshCw size={16}/> Refresh
+        </button>
+        <a className="primary investment-export-link" href="/api/investments/report.xlsx">
+          <ArrowDownToLine size={16}/> Export Excel
+        </a>
+      </div>
+    </header>
+    {loading&&<p role="status">Loading the internal ledger…</p>}
+    {error&&<p className="gmail-error" role="alert">{error}</p>}
+    {notice&&<p className="investment-saved" role="status">{notice}</p>}
+    {ledger&&<>
+      <div className="investment-metric-grid">
+        <article className="card investment-metric"><span>Virtual cash</span>
+          <strong>{money(ledger.overview.cash_total)}</strong></article>
+        <article className="card investment-metric"><span>Remaining cost basis</span>
+          <strong>{money(ledger.overview.cost_basis_total)}</strong></article>
+        <article className="card investment-metric"><span>Market value (manual)</span>
+          <strong>{ledger.overview.market_value===null?'N/A':money(ledger.overview.market_value)}</strong></article>
+        <article className="card investment-metric"><span>Realized P/L</span>
+          <strong className={ledger.overview.realized_pnl>=0?'positive':'negative'}>{money(ledger.overview.realized_pnl)}</strong></article>
+      </div>
+      {ledger.overview.unpriced_tickers.length>0&&<p className="investment-price-warning">
+        No manual price for {ledger.overview.unpriced_tickers.join(', ')}. Market value and unrealized P/L remain unavailable until priced.
+      </p>}
+      <section className="card investment-ledger-card">
+        <h3>Ownership by investor</h3>
+        <div className="investment-table-wrap"><table className="investment-table">
+          <thead><tr><th>Investor</th><th>Virtual cash</th><th>Cost basis</th>
+            <th>Market value</th><th>Unrealized P/L</th><th>Realized P/L</th><th>Total equity</th></tr></thead>
+          <tbody>{participants.map(p=><tr key={p.id}>
+            <td><strong>{p.name}</strong></td><td>{money(p.cash_balance)}</td>
+            <td>{money(p.remaining_cost_basis)}</td>
+            <td>{p.market_value===null?'N/A':money(p.market_value)}</td>
+            <td>{p.unrealized_pnl===null?'N/A':money(p.unrealized_pnl)}</td>
+            <td>{money(p.realized_pnl)}</td>
+            <td>{p.total_equity===null?'N/A':money(p.total_equity)}</td>
+          </tr>)}</tbody>
+        </table></div>
+        {participants.length===0&&<p className="investment-form-note">Add the first investor to begin.</p>}
+      </section>
+      <section className="card investment-ledger-card">
+        <h3>Company-level ownership</h3>
+        {tickerGroups.length===0?<p className="investment-form-note">No pooled stock positions recorded yet.</p>:
+          tickerGroups.map(group=><div className="investment-ticker-group" key={group.ticker}>
+            <div className="investment-ticker-title">
+              <strong>{group.ticker} · {group.lots} total lots</strong>
+              <span>Cost basis {money(group.cost)} · Market value {group.market===null?'N/A':money(group.market)}</span>
+            </div>
+            <div className="investment-trade-parts">
+              {group.owners.map(owner=><span key={owner.name}>{owner.name}: {owner.lots} lots</span>)}
+            </div>
+          </div>)}
+      </section>
+      <section className="card investment-ledger-card">
+        <h3>Stock positions and lot ownership</h3>
+        <div className="investment-table-wrap"><table className="investment-table">
+          <thead><tr><th>Investor</th><th>Ticker</th><th>Lots</th><th>Shares</th>
+            <th>Avg buy*</th><th>Cost basis</th><th>Price (manual)</th><th>Unrealized P/L</th><th>Quote date</th></tr></thead>
+          <tbody>{ledger.overview.holdings.map(h=><tr key={String(h.participant_id)+'-'+h.ticker}>
+            <td>{h.participant}</td><td><strong>{h.ticker}</strong></td>
+            <td>{h.lots}</td><td>{h.shares}</td><td>{money(h.average_price)}</td>
+            <td>{money(h.cost_basis)}</td>
+            <td>{h.quote===null?'N/A':money(h.quote)}</td>
+            <td>{h.unrealized_pnl===null?'N/A':money(h.unrealized_pnl)}</td>
+            <td>{h.quote_date??'Unpriced'}</td>
+          </tr>)}</tbody>
+        </table></div>
+        {ledger.overview.holdings.length===0&&<p className="investment-form-note">No holdings yet. Record virtual capital and a buy trade.</p>}
+        <small className="investment-form-note">*Average price is display-only; the ledger uses exact integer rupiah cost basis including fees.</small>
+      </section>
+      <div className="investment-form-grid">
+        <form className="card investment-ledger-card" onSubmit={e=>{
+          e.preventDefault();void perform(()=>api.investmentParticipant(participantName.trim()),
+            'Investor added.',()=>setParticipantName(''));
+        }}>
+          <h3>1 · Add investor</h3><p>Use an alias rather than storing private identity numbers.</p>
+          <label>Investor alias
+            <input required minLength={2} maxLength={70} value={participantName}
+              placeholder="Investor A" onChange={e=>setParticipantName(e.target.value)}/>
+          </label>
+          <button type="submit" className="primary" disabled={busy||participantName.trim().length<2}>
+            <Plus size={16}/> Add investor
+          </button>
+        </form>
+        <form className="card investment-ledger-card" onSubmit={e=>{
+          e.preventDefault();void perform(()=>api.investmentCash({
+            request_id:cashKey,participant_id:Number(cashParticipant),direction:cashDirection,
+            amount:Number(cashAmount),date:cashDate,note:cashNote.trim()
+          }),'Internal cash record saved.',()=>{
+            setCashKey(requestId());setCashAmount('');setCashNote('');
+          });
+        }}>
+          <h3>2 · Record capital</h3><p>Internal bookkeeping only, not a transfer or proof of funds.</p>
+          <div className="investment-form-row">
+            <label>Investor<select value={cashParticipant} onChange={e=>setCashParticipant(e.target.value)}>
+              <option value="">Choose investor</option>
+              {participants.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
+            </select></label>
+            <label>Type<select value={cashDirection} onChange={e=>setCashDirection(e.target.value as Direction)}>
+              <option value="contribution">Contribution (+)</option>
+              <option value="withdrawal">Withdrawal (−)</option>
+            </select></label>
+          </div>
+          <div className="investment-form-row">
+            <label>Amount (IDR)<input type="number" min="1" step="1" required value={cashAmount}
+              onChange={e=>setCashAmount(e.target.value)}/></label>
+            <label>Date<input type="date" max={today()} required value={cashDate}
+              onChange={e=>setCashDate(e.target.value)}/></label>
+          </div>
+          <label>Note (optional)<input maxLength={200} value={cashNote}
+            onChange={e=>setCashNote(e.target.value)}/></label>
+          <button type="submit" className="primary" disabled={busy||!cashValid}>
+            <Check size={16}/> Record movement
+          </button>
+        </form>
+      </div>
+
+      <form className="card investment-ledger-card investment-trade-form" onSubmit={e=>{
+        e.preventDefault();void perform(()=>api.investmentTrade({
+          request_id:tradeKey,side:tradeSide,ticker:tradeTicker.trim().toUpperCase(),
+          date:tradeDate,lots:Number(tradeLots),price:Number(tradePrice),
+          fee:Number(tradeFee),note:tradeNote.trim(),
+          allocations:allocations.map(a=>({
+            participant_id:Number(a.participant_id),lots:Number(a.lots)
+          })),
+        }),'Allocated trade recorded.',()=>{
+          setTradeKey(requestId());setTradeLots('');setTradePrice('');
+          setTradeFee('0');setTradeNote('');
+          setAllocations([{participant_id:participants[0]?String(participants[0].id):'',lots:''}]);
+        });
+      }}>
+        <h3>3 · Allocated stock transaction</h3>
+        <p>Record buy/sell transactions in chronological order. Participant lots must match total lots, and each participant must own enough cash or shares.</p>
+        <div className="investment-trade-fields">
+          <label>Side<select value={tradeSide} onChange={e=>setTradeSide(e.target.value as Side)}>
+            <option value="buy">Buy</option><option value="sell">Sell</option>
+          </select></label>
+          <label>IDX ticker<input required maxLength={8} placeholder="BBCA" value={tradeTicker}
+            onChange={e=>setTradeTicker(e.target.value.toUpperCase())}/></label>
+          <label>Date<input required type="date" max={today()} value={tradeDate}
+            onChange={e=>setTradeDate(e.target.value)}/></label>
+          <label>Total lots<input required type="number" min="1" max="100000" step="1" value={tradeLots}
+            onChange={e=>setTradeLots(e.target.value)}/></label>
+          <label>Price/share (IDR)<input required type="number" min="1" step="1" value={tradePrice}
+            onChange={e=>setTradePrice(e.target.value)}/></label>
+          <label>Broker fee (IDR)<input required type="number" min="0" step="1" value={tradeFee}
+            onChange={e=>setTradeFee(e.target.value)}/></label>
+        </div>
+        <div className="investment-allocation-heading">
+          <h4>Ownership allocation</h4>
+          <span className={allocationValid?'allocation-balanced':'allocation-unbalanced'}>
+            {allocatedLots} / {tradeLots||'0'} lots allocated
+          </span>
+        </div>
+        <div className="investment-allocation-list">
+          {allocations.map((row,index)=><div className="investment-allocation-row" key={index}>
+            <label>Investor<select value={row.participant_id}
+              onChange={e=>setAllocations(rows=>rows.map((r,i)=>i===index?
+                {...r,participant_id:e.target.value}:r))}>
+              <option value="">Choose investor</option>
+              {participants.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
+            </select></label>
+            <label>Lots<input type="number" min="1" step="1" value={row.lots}
+              onChange={e=>setAllocations(rows=>rows.map((r,i)=>i===index?
+                {...r,lots:e.target.value}:r))}/></label>
+            <button type="button" className="secondary investment-remove"
+              aria-label={'Remove investor allocation '+String(index+1)}
+              disabled={busy||allocations.length===1} onClick={()=>setAllocations(rows=>
+                rows.filter((_,i)=>i!==index))}><Trash2 size={16}/></button>
+          </div>)}
+        </div>
+        <button type="button" className="secondary investment-add-allocation"
+          disabled={busy||participants.length===0||allocations.length>=participants.length}
+          onClick={()=>setAllocations(rows=>[...rows,{participant_id:'',lots:''}])}>
+          <Plus size={16}/> Add investor allocation
+        </button>
+        <label>Trade note (optional)<input maxLength={200} value={tradeNote}
+          placeholder="Sanitized broker confirmation reference"
+          onChange={e=>setTradeNote(e.target.value)}/></label>
+        <button type="submit" className="primary" disabled={busy||!tradeValid}>
+          <Check size={16}/> Record allocated {tradeSide}
+        </button>
+      </form>
+      <form className="card investment-ledger-card investment-quote-form" onSubmit={e=>{
+        e.preventDefault();void perform(()=>api.investmentQuote({
+          ticker:quoteTicker,price:Number(quotePrice),as_of:quoteDate
+        }),'Manual market price recorded. This is not a live quote.',()=>setQuotePrice(''));
+      }}>
+        <h3>4 · Manual market reference</h3>
+        <p>Quotes are entered by you—not sourced live from IDX or Ajaib. Record a reliable price and date.</p>
+        <div className="investment-trade-fields">
+          <label>Ticker<select value={quoteTicker} onChange={e=>setQuoteTicker(e.target.value)}>
+            <option value="">Choose ticker</option>
+            {tickers.map(t=><option key={t} value={t}>{t}</option>)}
+          </select></label>
+          <label>Price/share (IDR)<input required type="number" min="1" step="1"
+            value={quotePrice} onChange={e=>setQuotePrice(e.target.value)}/></label>
+          <label>Quote date<input required type="date" max={today()}
+            value={quoteDate} onChange={e=>setQuoteDate(e.target.value)}/></label>
+        </div>
+        <button type="submit" className="primary" disabled={busy||!quoteTicker||
+          !Number.isSafeInteger(Number(quotePrice))||Number(quotePrice)<=0}>
+          <Check size={16}/> Save manual price
+        </button>
+      </form>
+      <section className="card investment-ledger-card" aria-label="Trade history">
+        <h3>Trade &amp; allocation history</h3>
+        {ledger.trades.map(t=><div className="investment-history-row" key={t.id}>
+          <div className="investment-history-heading">
+            <strong>{t.side==='buy'?'BUY':'SELL'} · {t.ticker} · {t.lots} lots</strong>
+            <span>{t.date} · {money(t.price)} per share · Fee {money(t.fee)}</span>
+          </div>
+          <div className="investment-trade-parts">
+            {t.allocations.map(a=><span key={a.participant_id}>
+              {a.participant}: {a.lots} lots{t.side==='sell'?' · realized '+money(a.realized_pnl):''}
+            </span>)}
+          </div>
+        </div>)}
+        {ledger.trades.length===0&&<p className="investment-form-note">No trades recorded yet.</p>}
+      </section>
+      <section className="card investment-ledger-card" aria-label="Capital history">
+        <h3>Capital contributions &amp; withdrawals</h3>
+        <div className="investment-table-wrap"><table className="investment-table">
+          <thead><tr><th>Date</th><th>Investor</th><th>Movement</th><th>Amount</th><th>Note</th></tr></thead>
+          <tbody>{ledger.cash_events.map(c=><tr key={c.id}>
+            <td>{c.date}</td><td>{c.participant}</td>
+            <td>{c.direction==='contribution'?'Contribution':'Withdrawal'}</td>
+            <td>{c.direction==='contribution'?'+':'−'}{money(c.amount)}</td>
+            <td>{c.note||'—'}</td>
+          </tr>)}</tbody>
+        </table></div>
+        {ledger.cash_events.length===0&&<p className="investment-form-note">No capital movements recorded.</p>}
+      </section>
+      <p className="investment-ledger-disclaimer">
+        Internal accounting and manual valuation only. This is not an official Ajaib statement,
+        trade execution, real-time data feed, legal ownership certificate or authorization to
+        manage third-party funds. Personal finance balances are intentionally separate.
+      </p>
+    </>}
+  </section>;
+}

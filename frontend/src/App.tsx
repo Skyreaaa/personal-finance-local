@@ -2,11 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import {
-  Activity, ArrowRight, BarChart3, Check,
+  Activity, ArrowDownToLine, ArrowRight, BarChart3, Check,
   ChevronRight, CircleHelp, CreditCard, Home, Menu, Moon, Plus, RefreshCw,
   Sun, Target, TrendingUp, X,
 } from 'lucide-react';
 import { api } from './api';
+import InvestmentsLedgerPanel from './InvestmentsLedgerPanel';
 import type { Dashboard, Drawer, GmailCandidate, GmailStatus, GmailSyncSummary, Goal, InvestmentBrokerAccount, InvestmentBrokerCatalogue, Page, Report, Scenario, Simulation, Transaction } from './types';
 
 const currency = (n: number) => `Rp ${new Intl.NumberFormat('id-ID', { maximumFractionDigits: 0 }).format(n)}`;
@@ -700,13 +701,33 @@ export default function App() {
             <a href="https://ojk.go.id/id/kanal/pasar-modal/data-dan-statistik/data-perusahaan-efek/default.aspx"
               target="_blank" rel="noopener noreferrer">Check official OJK directory</a>
           </section>
-          <section className="investment-next-step" aria-label="Investments next stage">
-            <div><div className="kicker">NEXT / PORTFOLIO LEDGER</div><h3>Holdings haven't been configured.</h3>
-              <p>Participant allocations, lots, buy/sell history and market prices will be added after the accounting model is implemented and reviewed. No portfolio values or returns are fabricated.</p></div>
+          <section className="investment-next-step" aria-label="Investment ledger availability">
+            <div>
+              <div className="kicker">MANUAL PORTFOLIO RECORDS</div>
+              <h3>{investmentAccount?.selected_by_user ? 'Investment ledger ready.' : 'Save your brokerage to begin.'}</h3>
+              <p>Record participant aliases, virtual contributions, allocated lots and buy/sell history without accessing your securities account.</p>
+              <p className="investment-form-note">No live quotes or verified Ajaib positions are loaded. You can enter a dated manual market price.</p>
+            </div>
           </section>
-          <p className="investment-risk-note">Pennyglide does not connect to Ajaib or any other brokerage, execute trades, or authorize pooling other people's funds. A private allocation record does not establish legal securities ownership.</p>
+          {investmentAccount?.selected_by_user && personalMode && <InvestmentsLedgerPanel/>}
+          <p className="investment-risk-note">Internal bookkeeping only. Pennyglide does not access your Ajaib account, place orders, receive funds, or establish legal ownership for participants. Check the brokerage's rules and applicable regulations before using a personal account to manage funds belonging to others.</p>
         </section>}
         {page === 'Reports' && <>
+          <section className="report-export-menu" aria-label="Export formal Excel reports">
+            <div>
+              <div className="kicker">EXPORT / FINANCIAL REPORTS</div>
+              <h2>Download ledger statements</h2>
+              <p>Professional Excel workbooks with rupiah amounts, dated entries and audit limitations. These are unaudited internal reports.</p>
+            </div>
+            <div className="report-export-actions">
+              <a href="/api/reports/export.xlsx" className="primary">
+                <ArrowDownToLine size={16}/> Personal finance (.xlsx)
+              </a>
+              {personalMode && <a href="/api/investments/report.xlsx" className="secondary">
+                <ArrowDownToLine size={16}/> Investments (.xlsx)
+              </a>}
+            </div>
+          </section>
           <div className="report-kpis"><button className="card reveal" onClick={() => setDrawer('cashflow')}><div className="kicker">INCOME</div><strong>{currency(totals.income)}</strong><small>{personalMode ? 'Personal records' : 'Demo records'}</small></button><button className="card reveal" style={{ '--order': 1 } as CSSProperties} onClick={() => setDrawer('cashflow')}><div className="kicker">EXPENSES</div><strong>{currency(totals.expense)}</strong><small>{personalMode ? 'Personal records' : 'Demo records'}</small></button><button className="card report-net texture-stack reveal" style={{ '--order': 2 } as CSSProperties} onClick={() => setDrawer('score')}><div className="kicker">NET CASH FLOW</div><strong>{currency(totals.income - totals.expense)}</strong><small>Not equal to bank account balance</small></button></div>
           <div className="report-main"><section className="card texture-grid reveal" style={{ '--order': 3 } as CSSProperties}><h2>Income and expenses</h2><p>Based only on transactions stored locally</p>{report?.months.map((m, i) => <div className="report-month" key={m.month}><strong>{m.month}</strong><div className="stacked-bar"><span className="income-bar" style={{ width: `${m.income / Math.max(m.income, m.expense, 1) * 100}%` }} /><span className="expense-bar" style={{ width: `${m.expense / Math.max(m.income, m.expense, 1) * 100}%` }} /></div><small>{currency(m.income)} in · {currency(m.expense)} out</small><span className="sr-only">Month {i + 1}</span></div>)}</section><section className="card texture-grain reveal" style={{ '--order': 4 } as CSSProperties}><h2>Spending breakdown</h2><p>Categories use your stored corrections</p><div className="category-list">{spendCategories.map(([name, amount]) => <div className="category-row" key={name}><div><span>{name}</span><span>{compact(amount)}</span></div><Progress value={amount / maxCategory * 100}/></div>)}</div></section></div>
         </>}

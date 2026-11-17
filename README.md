@@ -54,7 +54,7 @@ cargo fmt --check
 cargo test
 ~~~
 
-Validation: this Rust OAuth callback/client-loader change passed 10 Cargo unit tests in an isolated build environment. OAuth consent with your actual Google account and visual browser interaction have not been verified. If your local build fails, share the exact terminal error. The original Python instructions below remain as a fallback path.
+Validation: the current Rust backend and React frontend passed automated unit/build tests and a synthetic local HTTP end-to-end check of Investments and Excel exports. Real account integration, OAuth consent on your own device and interactive browser/mobile QA still require local verification. The original Python backend below remains a fallback for older functionality, not the Investments ledger.
 
 ### Design-to-code changes
 
@@ -74,6 +74,8 @@ Validation: this Rust OAuth callback/client-loader change passed 10 Cargo unit t
 - Balance baseline: opening balance plus recorded income minus expenses, with virtual goal allocations removed from spendable money. Manual current-balance reconciliation resets the checkpoint to avoid double-counting historical transactions.
 - Purchase simulator: conservative/realistic/optimistic projections based on locally recorded income/expenses.
 - Reports, internal financial wellness estimate (not a credit score), and real streak count based on recorded goal allocations.
+- Investments: selected Indonesian brokerage (default Ajaib), participant aliases, virtual capital ledger, exact buy/sell lot allocations, per-investor weighted-average cost basis and P/L, manually dated stock quotes (not live).
+- Formal-style **Excel XLSX downloads** from Reports: separate personal finance workbook (5 sheets) and internal pooled investment report (8 sheets); neither is audited nor an official statement. See [INVESTMENTS_LEDGER.md](docs/INVESTMENTS_LEDGER.md).
 - Conservative **local sample-notification parser** and deduplication API, for testing using fictional email strings.
 
 ## NOT built or verified yet
@@ -81,6 +83,7 @@ Validation: this Rust OAuth callback/client-loader change passed 10 Cargo unit t
 - End-to-end sign-in with your real Google account and coverage of real Mandiri email formats are **not yet verified**. Rust has OAuth endpoints, three-minute polling, conservative candidate parsing and review; no bank account API is connected.
 - iOS-native application or App Store build. iPhone layout is a responsive web app.
 - Financial advice, accurate credit scoring, production access control, or guaranteed coverage of all banking transactions.
+- Live IDX/Ajaib quotes, brokerage login, real-money transfers, trading orders, third-party legal custody, dividends, corporate actions, broker-statement reconciliation and immutable corrections to investment allocations. These require additional design, licensing or independent broker/compliance verification.
 
 ## Prerequisites
 

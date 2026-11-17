@@ -2,6 +2,8 @@
 //! Runs on loopback; Gmail integration is opt-in and requires user OAuth consent.
 mod gmail;
 mod investments;
+mod investment_ledger;
+mod finance_export;
 mod mandiri;
 use axum::{
     extract::{Path, Query, State},
@@ -435,6 +437,7 @@ fn initialize(db:&Connection) -> rusqlite::Result<()> {
           category TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected')));
         CREATE INDEX IF NOT EXISTS ix_gmail_candidates_status ON gmail_candidates(status);
     "#)?;
+    investment_ledger::initialize(db)?;
     let initialized:Option<String>=db.query_row("SELECT value FROM settings WHERE key='initialized'",[],|r|r.get(0)).optional()?;
     if initialized.is_some() {return Ok(())}
     // Personal databases are not seeded with fake balances, transactions, or savings goals.
@@ -508,12 +511,19 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         .route("/api/transactions/income",post(manual_income))
         .route("/api/investments/brokers",get(investments::list_brokers))
         .route("/api/investments/account",get(investments::get_account).post(investments::save_account))
+        .route("/api/investments/ledger",get(investment_ledger::get_ledger))
+        .route("/api/investments/participants",post(investment_ledger::create_participant))
+        .route("/api/investments/cash",post(investment_ledger::create_cash))
+        .route("/api/investments/trades",post(investment_ledger::create_trade))
+        .route("/api/investments/quotes",post(investment_ledger::create_quote))
+        .route("/api/investments/report.xlsx",get(investment_ledger::export_report))
         .route("/api/transactions/{id}/category",patch(correct_category))
         .route("/api/goals",get(list_goals).post(create_goal))
         .route("/api/goals/{id}/allocate",post(allocate))
         .route("/api/balance/reconcile",post(reconcile))
         .route("/api/simulator",get(simulator))
         .route("/api/reports",get(reports))
+        .route("/api/reports/export.xlsx",get(finance_export::export))
         .route("/api/notifications/demo",post(demo_notification))
         .route("/api/gmail/status",get(gmail::status))
         .route("/api/gmail/connect",post(gmail::connect))
@@ -525,7 +535,12 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         .route("/api/gmail/candidates/{id}/approve",post(gmail::approve))
         .route("/api/gmail/candidates/{id}/reject",post(gmail::reject))
         .layer(cors).with_state(state);
-    let addr=SocketAddr::from(([127,0,0,1],9998));
+    // Loopback-only optional port override for isolated automated tests.
+    // Normal Pennyglide always uses 9998; the frontend proxy expects 9998.
+    let port=std::env::var("PENNYGLIDE_API_PORT").ok()
+        .and_then(|value|value.parse::<u16>().ok())
+        .filter(|value|*value>=1024).unwrap_or(9998);
+    let addr=SocketAddr::from(([127,0,0,1],port));
     let listener=tokio::net::TcpListener::bind(addr).await?;
     println!("Pennyglide Rust API at http://{addr} (local-first; Gmail opt-in)");
     axum::serve(listener,router).await?;

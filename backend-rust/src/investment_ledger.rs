@@ -1,0 +1,1026 @@
+//! Internal pooled-investment accounting. Not an order router, client-asset
+//! custodian, legal ownership record or verified statement from a broker.
+use crate::{invalid,lock,setting,ApiError,ApiResult,AppState};
+use axum::{extract::State,http::StatusCode,Json};
+use chrono::{Local,NaiveDate,Utc};
+use rusqlite::{params,Connection,OptionalExtension};
+use serde::{Deserialize,Serialize};
+use serde_json::{json,Value};
+use std::collections::{BTreeMap,BTreeSet};
+
+const MAX_IDR:i64=1_000_000_000_000;
+const LOT_SIZE:i64=100;
+
+pub fn initialize(db:&Connection)->rusqlite::Result<()>{
+    db.execute_batch(r#"
+    CREATE TABLE IF NOT EXISTS investment_participants(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS investment_assets(
+      ticker TEXT PRIMARY KEY,
+      exchange TEXT NOT NULL DEFAULT 'IDX',
+      shares_per_lot INTEGER NOT NULL DEFAULT 100
+        CHECK(shares_per_lot=100)
+    );
+    CREATE TABLE IF NOT EXISTS investment_cash_events(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      request_id TEXT NOT NULL UNIQUE,
+      participant_id INTEGER NOT NULL REFERENCES investment_participants(id),
+      direction TEXT NOT NULL CHECK(direction IN ('contribution','withdrawal')),
+      amount INTEGER NOT NULL CHECK(amount>0),
+      event_date TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      recorded_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS investment_trades(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      request_id TEXT NOT NULL UNIQUE,
+      ticker TEXT NOT NULL REFERENCES investment_assets(ticker),
+      side TEXT NOT NULL CHECK(side IN ('buy','sell')),
+      trade_date TEXT NOT NULL,
+      price_per_share INTEGER NOT NULL CHECK(price_per_share>0),
+      shares INTEGER NOT NULL CHECK(shares>0 AND shares%100=0),
+      fee INTEGER NOT NULL CHECK(fee>=0),
+      recorded_at TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_investment_trades_date
+      ON investment_trades(trade_date,id);
+    CREATE TABLE IF NOT EXISTS investment_trade_allocations(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      trade_id INTEGER NOT NULL REFERENCES investment_trades(id),
+      participant_id INTEGER NOT NULL REFERENCES investment_participants(id),
+      shares INTEGER NOT NULL CHECK(shares>0 AND shares%100=0),
+      allocated_fee INTEGER NOT NULL CHECK(allocated_fee>=0),
+      released_basis INTEGER NOT NULL DEFAULT 0 CHECK(released_basis>=0),
+      realized_pnl INTEGER NOT NULL DEFAULT 0,
+      UNIQUE(trade_id,participant_id)
+    );
+    CREATE TABLE IF NOT EXISTS investment_quotes(
+      ticker TEXT PRIMARY KEY REFERENCES investment_assets(ticker),
+      price_per_share INTEGER NOT NULL CHECK(price_per_share>0),
+      price_as_of TEXT NOT NULL,
+      source TEXT NOT NULL DEFAULT 'manual' CHECK(source='manual'),
+      recorded_at TEXT NOT NULL
+    );
+    "#)
+}
+fn personal_account(db:&Connection)->ApiResult<()>{
+    if setting(db,"data_mode")?.as_deref()!=Some("personal"){
+        return Err(ApiError(StatusCode::CONFLICT,
+            "Investment ledger is only available in personal mode.".into()))
+    }
+    let exists:Option<i64>=db.query_row("SELECT id FROM investment_accounts WHERE id=1",
+        [],|r|r.get(0)).optional()?;
+    if exists.is_none(){return Err(ApiError(StatusCode::CONFLICT,
+        "Save the brokerage selection before recording simulated investments.".into()))}
+    Ok(())
+}
+fn valid_date(input:&str)->ApiResult<String>{
+    let date=NaiveDate::parse_from_str(input,"%Y-%m-%d")
+        .map_err(|_|invalid("Use a valid date in YYYY-MM-DD format"))?;
+    if date.to_string()!=input || date>Local::now().date_naive(){
+        return Err(invalid("Date must be valid and cannot be in the future"))
+    }
+    Ok(input.into())
+}
+fn valid_request_id(id:&str)->ApiResult<()>{
+    if id.len()<8||id.len()>128||
+        !id.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'||c=='_'){
+        return Err(invalid("Invalid request id"))
+    }
+    Ok(())
+}
+fn valid_note(note:&str)->ApiResult<String>{
+    let note=note.trim();
+    if note.chars().count()>200||note.chars().any(char::is_control){
+        return Err(invalid("Note must be at most 200 characters"))
+    }
+    Ok(note.to_owned())
+}
+fn valid_ticker(raw:&str)->ApiResult<String>{
+    let ticker=raw.trim().to_ascii_uppercase();
+    if ticker.len()<2||ticker.len()>8||
+        !ticker.chars().all(|c|c.is_ascii_uppercase()||c.is_ascii_digit()){
+        return Err(invalid("Use an Indonesian stock ticker (2–8 letters/numbers)"))
+    }
+    Ok(ticker)
+}
+fn mul(a:i64,b:i64)->ApiResult<i64>{
+    a.checked_mul(b).ok_or_else(||invalid("Total investment amount exceeds the supported limit"))
+}
+fn round_fraction(value:i64,part:i64,total:i64)->ApiResult<i64>{
+    if value<0||part<0||total<=0||part>total{return Err(invalid("Invalid proportional allocation"))}
+    let result=(i128::from(value)*i128::from(part)+i128::from(total/2))/i128::from(total);
+    i64::try_from(result).map_err(|_|invalid("Allocated amount exceeds range"))
+}
+#[derive(Serialize,Clone)]
+pub struct Participant {id:i64,name:String}
+#[derive(Serialize,Clone)]
+pub struct Holding {
+    participant_id:i64,participant:String,ticker:String,shares:i64,lots:i64,
+    cost_basis:i64,average_price:f64,realized_pnl:i64,
+    quote:Option<i64>,quote_date:Option<String>,market_value:Option<i64>,
+    unrealized_pnl:Option<i64>,
+}
+#[derive(Serialize,Clone)]
+pub struct ParticipantSummary {
+    id:i64,name:String,cash_balance:i64,
+    remaining_cost_basis:i64,realized_pnl:i64,
+    market_value:Option<i64>,unrealized_pnl:Option<i64>,
+    total_equity:Option<i64>,
+}
+#[derive(Serialize)]
+pub struct Overview {
+    mode:&'static str,disclaimer:&'static str,
+    participants:Vec<ParticipantSummary>,
+    holdings:Vec<Holding>,
+    cash_total:i64,cost_basis_total:i64,
+    market_value:Option<i64>,unrealized_pnl:Option<i64>,
+    realized_pnl:i64,equity_total:Option<i64>,
+    unpriced_tickers:Vec<String>,trade_count:usize,
+}
+#[derive(Default,Clone)]
+struct Slot{shares:i64,basis:i64,realized:i64}
+struct Accounting {
+    participants:Vec<Participant>,
+    cash:BTreeMap<i64,i64>,
+    holdings:BTreeMap<(i64,String),Slot>,
+    quotes:BTreeMap<String,(i64,String)>,
+    trade_count:usize,
+}
+fn accounting(db:&Connection)->ApiResult<Accounting>{
+    let participants={
+        let mut stmt=db.prepare("SELECT id,name FROM investment_participants ORDER BY id")?;
+        let participants=stmt.query_map([],|r|Ok(Participant{id:r.get(0)?,name:r.get(1)?}))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        participants
+    };
+    let mut cash:BTreeMap<i64,i64>=participants.iter().map(|p|(p.id,0)).collect();
+    {
+        let mut stmt=db.prepare(
+            "SELECT participant_id,direction,amount FROM investment_cash_events ORDER BY event_date,id")?;
+        let rows=stmt.query_map([],|r|
+            Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?)))?;
+        for row in rows {
+            let(pid,dir,amount)=row?;
+            let entry=cash.get_mut(&pid).ok_or_else(||invalid("Cash record has unknown investor"))?;
+            *entry=if dir=="contribution"{
+                entry.checked_add(amount)
+            }else{entry.checked_sub(amount)}
+              .ok_or_else(||invalid("Cash ledger overflow"))?;
+        }
+    }
+    let mut holdings:BTreeMap<(i64,String),Slot>=BTreeMap::new();
+    let mut quote_map:BTreeMap<String,(i64,String)>=BTreeMap::new();
+    {
+        let mut stmt=db.prepare("SELECT ticker,price_per_share,price_as_of FROM investment_quotes")?;
+        let rows=stmt.query_map([],|r|Ok(
+            (r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?)))?;
+        for row in rows{let(t,p,d)=row?;quote_map.insert(t,(p,d));}
+    }
+    let mut trade_count=0usize;
+    {
+        let mut stmt=db.prepare(
+            "SELECT t.id,t.ticker,t.side,t.price_per_share,a.participant_id,a.shares,\
+                    a.allocated_fee,a.released_basis,a.realized_pnl \
+             FROM investment_trades t JOIN investment_trade_allocations a ON a.trade_id=t.id \
+             ORDER BY t.trade_date,t.id,a.id")?;
+        let rows=stmt.query_map([],|r|Ok((
+            r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+            r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?,
+            r.get::<_,i64>(6)?,r.get::<_,i64>(7)?,r.get::<_,i64>(8)?)))?;
+        let mut last_id=None;
+        for row in rows {
+            let(id,ticker,side,price,pid,shares,fee,released,realized)=row?;
+            if last_id!=Some(id){trade_count+=1;last_id=Some(id)}
+            let gross=mul(price,shares)?;
+            let slot=holdings.entry((pid,ticker)).or_default();
+            let entry=cash.get_mut(&pid).ok_or_else(||invalid("Trade allocation has unknown investor"))?;
+            if side=="buy"{
+                slot.shares=slot.shares.checked_add(shares).ok_or_else(||invalid("Share overflow"))?;
+                slot.basis=slot.basis.checked_add(gross).and_then(|v|v.checked_add(fee))
+                    .ok_or_else(||invalid("Cost-basis overflow"))?;
+                *entry=entry.checked_sub(gross).and_then(|v|v.checked_sub(fee))
+                    .ok_or_else(||invalid("Cash overflow"))?;
+            }else{
+                if slot.shares<shares||slot.basis<released{
+                    return Err(invalid("Recorded sale is inconsistent with ownership"))
+                }
+                slot.shares-=shares;
+                slot.basis-=released;
+                slot.realized=slot.realized.checked_add(realized).ok_or_else(||invalid("P/L overflow"))?;
+                *entry=entry.checked_add(gross).and_then(|v|v.checked_sub(fee))
+                    .ok_or_else(||invalid("Cash overflow"))?;
+            }
+        }
+    }
+    Ok(Accounting{participants,cash,holdings,quotes:quote_map,trade_count})
+}
+
+fn overview(db:&Connection)->ApiResult<Overview>{
+    let state=accounting(db)?;
+    let mut rows=Vec::new();
+    let mut summaries=Vec::new();
+    let mut total_cash=0i64;
+    let mut total_basis=0i64;
+    let mut total_realized=0i64;
+    let mut total_market=0i64;
+    let mut any_unpriced=BTreeSet::<String>::new();
+    for participant in &state.participants{
+        let pid=participant.id;
+        let cash=*state.cash.get(&pid).unwrap_or(&0);
+        total_cash=total_cash.checked_add(cash).ok_or_else(||invalid("Cash total overflow"))?;
+        let mut personal_basis=0i64;
+        let mut personal_realized=0i64;
+        let mut personal_market=0i64;
+        let mut missing=false;
+        for ((holder,ticker),slot) in &state.holdings{
+            if *holder!=pid{continue}
+            personal_realized=personal_realized.checked_add(slot.realized).ok_or_else(||invalid("Profit overflow"))?;
+            if slot.shares==0{continue}
+            let quoted=state.quotes.get(ticker);
+            let market=if let Some((price,_))=quoted{
+                Some(mul(slot.shares,*price)?)
+            }else{missing=true;any_unpriced.insert(ticker.clone());None};
+            let pnl=market.map(|v|v-slot.basis);
+            personal_market=personal_market.checked_add(market.unwrap_or(0))
+                .ok_or_else(||invalid("Market value overflow"))?;
+            personal_basis=personal_basis.checked_add(slot.basis).ok_or_else(||invalid("Basis overflow"))?;
+            rows.push(Holding{
+                participant_id:pid,participant:participant.name.clone(),
+                ticker:ticker.clone(),shares:slot.shares,lots:slot.shares/LOT_SIZE,
+                cost_basis:slot.basis,average_price:slot.basis as f64/slot.shares as f64,
+                realized_pnl:slot.realized,
+                quote:quoted.map(|(v,_)|*v),
+                quote_date:quoted.map(|(_,d)|d.clone()),
+                market_value:market,unrealized_pnl:pnl
+            });
+        }
+        total_basis=total_basis.checked_add(personal_basis).ok_or_else(||invalid("Basis total overflow"))?;
+        total_realized=total_realized.checked_add(personal_realized).ok_or_else(||invalid("Realized total overflow"))?;
+        total_market=total_market.checked_add(personal_market).ok_or_else(||invalid("Market total overflow"))?;
+        summaries.push(ParticipantSummary{
+            id:pid,name:participant.name.clone(),cash_balance:cash,
+            remaining_cost_basis:personal_basis,realized_pnl:personal_realized,
+            market_value:if missing{None}else{Some(personal_market)},
+            unrealized_pnl:if missing{None}else{Some(personal_market-personal_basis)},
+            total_equity:if missing{None}else{cash.checked_add(personal_market)},
+        });
+    }
+    let fully_priced=any_unpriced.is_empty();
+    Ok(Overview{
+        mode:"manual_internal_recordkeeping",
+        disclaimer:"Manual internal allocations, not official ownership, broker statements, or live market data. No funds or trades are executed by Pennyglide.",
+        participants:summaries,holdings:rows,
+        cash_total:total_cash,cost_basis_total:total_basis,
+        market_value:if fully_priced{Some(total_market)}else{None},
+        unrealized_pnl:if fully_priced{Some(total_market-total_basis)}else{None},
+        realized_pnl:total_realized,
+        equity_total:if fully_priced{total_cash.checked_add(total_market)}else{None},
+        unpriced_tickers:any_unpriced.into_iter().collect(),
+        trade_count:state.trade_count,
+    })
+}
+#[derive(Serialize)]
+pub struct CashRow {
+    id:i64,participant_id:i64,participant:String,direction:String,amount:i64,
+    date:String,note:String,
+}
+fn cash_rows(db:&Connection)->ApiResult<Vec<CashRow>>{
+    let mut stmt=db.prepare(
+        "SELECT e.id,e.participant_id,p.name,e.direction,e.amount,e.event_date,e.note \
+         FROM investment_cash_events e JOIN investment_participants p ON p.id=e.participant_id \
+         ORDER BY e.event_date DESC,e.id DESC")?;
+    let rows=stmt.query_map([],|r|Ok(CashRow{
+        id:r.get(0)?,participant_id:r.get(1)?,participant:r.get(2)?,
+        direction:r.get(3)?,amount:r.get(4)?,date:r.get(5)?,note:r.get(6)?,
+    }))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+#[derive(Serialize)]
+pub struct AllocationRow {
+    participant_id:i64,participant:String,lots:i64,fee:i64,
+    released_basis:i64,realized_pnl:i64,
+}
+#[derive(Serialize)]
+pub struct TradeRow{
+    id:i64,date:String,ticker:String,side:String,lots:i64,
+    price:i64,fee:i64,note:String,
+    allocations:Vec<AllocationRow>
+}
+fn trade_rows(db:&Connection)->ApiResult<Vec<TradeRow>>{
+    let mut stmt=db.prepare(
+        "SELECT id,trade_date,ticker,side,shares,price_per_share,fee,note \
+         FROM investment_trades ORDER BY trade_date DESC,id DESC")?;
+    let rows=stmt.query_map([],|r|Ok((
+        r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+        r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?,
+        r.get::<_,i64>(6)?,r.get::<_,String>(7)?
+    )))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut result=Vec::with_capacity(rows.len());
+    let mut allocations=db.prepare(
+        "SELECT a.participant_id,p.name,a.shares,a.allocated_fee,a.released_basis,a.realized_pnl \
+         FROM investment_trade_allocations a JOIN investment_participants p ON p.id=a.participant_id \
+         WHERE a.trade_id=?1 ORDER BY a.id")?;
+    for (id,date,ticker,side,shares,price,fee,note) in rows{
+        let allocations=allocations.query_map([id],|r|Ok(AllocationRow{
+            participant_id:r.get(0)?,participant:r.get(1)?,
+            lots:r.get::<_,i64>(2)?/LOT_SIZE,fee:r.get(3)?,
+            released_basis:r.get(4)?,realized_pnl:r.get(5)?,
+        }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        result.push(TradeRow{id,date,ticker,side,lots:shares/LOT_SIZE,price,fee,note,allocations});
+    }
+    Ok(result)
+}
+pub async fn get_ledger(State(s):State<AppState>)->ApiResult<Json<Value>>{
+    let db=lock(&s)?;
+    personal_account(&db)?;
+    Ok(Json(json!({
+        "overview":overview(&db)?,
+        "cash_events":cash_rows(&db)?,
+        "trades":trade_rows(&db)?,
+    })))
+}
+#[derive(Deserialize)]
+pub struct ParticipantInput{name:String}
+fn add_participant(db:&Connection,input:&ParticipantInput)->ApiResult<i64>{
+    personal_account(db)?;
+    let name=input.name.trim();
+    if name.chars().count()<2||name.chars().count()>70||name.chars().any(char::is_control){
+        return Err(invalid("Participant alias must have 2–70 readable characters"))
+    }
+    let exists:Option<i64>=db.query_row("SELECT id FROM investment_participants WHERE name=?1 COLLATE NOCASE",
+        [name],|r|r.get(0)).optional()?;
+    if exists.is_some(){return Err(ApiError(StatusCode::CONFLICT,"This participant alias is already registered.".into()))}
+    db.execute("INSERT INTO investment_participants(name,created_at) VALUES(?1,?2)",
+        params![name,Utc::now().to_rfc3339()])?;
+    Ok(db.last_insert_rowid())
+}
+pub async fn create_participant(State(s):State<AppState>,Json(input):Json<ParticipantInput>)
+    ->ApiResult<(StatusCode,Json<Value>)>{
+    let db=lock(&s)?;
+    let id=add_participant(&db,&input)?;
+    Ok((StatusCode::CREATED,Json(json!({"id":id,"ok":true}))))
+}
+#[derive(Deserialize)]
+pub struct CashInput {
+    request_id:String,participant_id:i64,direction:String,amount:i64,date:String,
+    #[serde(default)]note:String
+}
+fn record_cash(db:&mut Connection,input:&CashInput)->ApiResult<i64>{
+    personal_account(db)?;valid_request_id(&input.request_id)?;
+    let date=valid_date(&input.date)?;
+    let note=valid_note(&input.note)?;
+    if !(1..=MAX_IDR).contains(&input.amount){return Err(invalid("Cash amount must be positive IDR"))}
+    if !matches!(input.direction.as_str(),"contribution"|"withdrawal"){
+        return Err(invalid("Cash direction must be contribution or withdrawal"))
+    }
+    if let Some(id)=db.query_row(
+        "SELECT id FROM investment_cash_events WHERE request_id=?1",
+        [&input.request_id],|r|r.get::<_,i64>(0)).optional()?{
+        return Ok(id)
+    }
+    let state=accounting(db)?;
+    let cash=*state.cash.get(&input.participant_id)
+        .ok_or_else(||invalid("Unknown participant"))?;
+    if input.direction=="withdrawal" {
+        if input.amount>cash{return Err(invalid("Withdrawal exceeds participant virtual cash balance"))}
+        // Backdating a cash withdrawal could silently invalidate historical
+        // purchase funding. The current report is not an event-time bank ledger.
+        let latest:Option<String>=db.query_row(
+            "SELECT MAX(trade_date) FROM investment_trades",[],|r|r.get(0))?;
+        if latest.as_deref().is_some_and(|v|v>date.as_str()){
+            return Err(invalid("Withdrawal date predates recorded trades. Use a later date."))
+        }
+    }
+    let tr=db.transaction()?;
+    tr.execute(
+        "INSERT INTO investment_cash_events(request_id,participant_id,direction,amount,event_date,note,recorded_at) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![input.request_id,input.participant_id,input.direction,input.amount,date,note,
+            Utc::now().to_rfc3339()])?;
+    let id=tr.last_insert_rowid();
+    tr.commit()?;
+    Ok(id)
+}
+pub async fn create_cash(State(s):State<AppState>,Json(input):Json<CashInput>)
+    ->ApiResult<(StatusCode,Json<Value>)>{
+    let mut db=lock(&s)?;
+    let id=record_cash(&mut db,&input)?;
+    Ok((StatusCode::CREATED,Json(json!({"id":id,"ok":true}))))
+}
+
+#[derive(Deserialize)]
+pub struct AllocationInput{participant_id:i64,lots:i64}
+#[derive(Deserialize)]
+pub struct TradeInput{
+    request_id:String,side:String,ticker:String,date:String,
+    price:i64,lots:i64,fee:i64,
+    allocations:Vec<AllocationInput>,
+    #[serde(default)]note:String,
+}
+fn record_trade(db:&mut Connection,input:&TradeInput)->ApiResult<i64>{
+    personal_account(db)?;
+    valid_request_id(&input.request_id)?;
+    let date=valid_date(&input.date)?;
+    let ticker=valid_ticker(&input.ticker)?;
+    let note=valid_note(&input.note)?;
+    if !matches!(input.side.as_str(),"buy"|"sell"){
+        return Err(invalid("Trade side must be buy or sell"))
+    }
+    if input.lots<=0||input.lots>100_000||input.price<=0||input.price>MAX_IDR{
+        return Err(invalid("Invalid price or number of lots"))
+    }
+    let shares=mul(input.lots,LOT_SIZE)?;
+    let gross=mul(shares,input.price)?;
+    if gross>MAX_IDR || input.fee<0 || input.fee>gross{
+        return Err(invalid("Trade amount or broker fee is outside the supported range"))
+    }
+    if input.allocations.is_empty()||input.allocations.len()>100{
+        return Err(invalid("Allocate shares to at least one participant"))
+    }
+    let mut ids=BTreeSet::new();
+    let mut allocated_lots=0i64;
+    for entry in &input.allocations{
+        if entry.lots<=0||!ids.insert(entry.participant_id){
+            return Err(invalid("Each allocation must have unique participant and positive lots"))
+        }
+        allocated_lots=allocated_lots.checked_add(entry.lots)
+            .ok_or_else(||invalid("Allocation quantity overflow"))?;
+    }
+    if allocated_lots!=input.lots{
+        return Err(invalid("Allocated lots must equal the brokerage trade lots"))
+    }
+    if let Some(id)=db.query_row(
+        "SELECT id FROM investment_trades WHERE request_id=?1",[&input.request_id],
+        |r|r.get::<_,i64>(0)).optional()?{
+        return Ok(id)
+    }
+    let latest:Option<String>=db.query_row(
+        "SELECT MAX(trade_date) FROM investment_trades",[],|r|r.get(0))?;
+    if latest.as_deref().is_some_and(|v|v>date.as_str()){
+        return Err(invalid("Trade date precedes the latest recorded trade. Record trades chronologically."))
+    }
+    let state=accounting(db)?;
+    let future_contributions={
+        let mut stmt=db.prepare(
+            "SELECT participant_id,COALESCE(SUM(CASE WHEN direction='contribution' THEN amount ELSE -amount END),0) \
+             FROM investment_cash_events WHERE event_date>?1 GROUP BY participant_id")?;
+        let rows=stmt.query_map([&date],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)))?;
+        rows.collect::<rusqlite::Result<BTreeMap<_,_>>>()?
+    };
+    // Allocate fees pro rata, with all rounding residue in the last row.
+    let mut used_fee=0i64;
+    let mut rows=Vec::with_capacity(input.allocations.len());
+    for (idx,allocation) in input.allocations.iter().enumerate(){
+        if !state.cash.contains_key(&allocation.participant_id){
+            return Err(invalid("An allocation references an unknown participant"))
+        }
+        let part_shares=mul(allocation.lots,LOT_SIZE)?;
+        let fee=if idx+1==input.allocations.len(){
+            input.fee-used_fee
+        }else{
+            let value=round_fraction(input.fee,part_shares,shares)?;
+            used_fee=used_fee.checked_add(value).ok_or_else(||invalid("Fee allocation overflow"))?;
+            if used_fee>input.fee{return Err(invalid("Fee rounding exceeded total fee"))}
+            value
+        };
+        let part_gross=mul(part_shares,input.price)?;
+        let slot=state.holdings.get(&(allocation.participant_id,ticker.clone()))
+            .cloned().unwrap_or_default();
+        let(cash,basis,realized)=if input.side=="buy"{
+            let cash=state.cash[&allocation.participant_id];
+            let future=*future_contributions.get(&allocation.participant_id).unwrap_or(&0);
+            let available=cash.checked_sub(future).ok_or_else(||invalid("Cash overflow"))?;
+            let required=part_gross.checked_add(fee).ok_or_else(||invalid("Buy cost overflow"))?;
+            if available<required{
+                return Err(invalid("A participant has insufficient virtual cash as of the trade date"))
+            }
+            (required,0,0)
+        }else{
+            if slot.shares<part_shares||slot.shares<=0{
+                return Err(invalid("Sell allocation exceeds participant holdings"))
+            }
+            let basis=if part_shares==slot.shares {slot.basis}
+                else{round_fraction(slot.basis,part_shares,slot.shares)?.min(slot.basis)};
+            let net=part_gross.checked_sub(fee)
+                .ok_or_else(||invalid("Sell fee exceeds gross proceeds"))?;
+            (net,basis,net-basis)
+        };
+        rows.push((allocation.participant_id,part_shares,fee,basis,realized,cash));
+    }
+    let tr=db.transaction()?;
+    tr.execute("INSERT OR IGNORE INTO investment_assets(ticker,exchange,shares_per_lot) \
+                VALUES(?1,'IDX',100)",[&ticker])?;
+    tr.execute("INSERT INTO investment_trades(request_id,ticker,side,trade_date,price_per_share,shares,fee,recorded_at,note) \
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![
+        input.request_id,ticker,input.side,date,input.price,shares,input.fee,
+        Utc::now().to_rfc3339(),note
+    ])?;
+    let id=tr.last_insert_rowid();
+    for (participant_id,part_shares,fee,basis,realized,_) in rows{
+        tr.execute("INSERT INTO investment_trade_allocations \
+            (trade_id,participant_id,shares,allocated_fee,released_basis,realized_pnl) \
+            VALUES(?1,?2,?3,?4,?5,?6)",
+            params![id,participant_id,part_shares,fee,basis,realized])?;
+    }
+    tr.commit()?;
+    Ok(id)
+}
+pub async fn create_trade(State(s):State<AppState>,Json(input):Json<TradeInput>)
+    ->ApiResult<(StatusCode,Json<Value>)>{
+    let mut db=lock(&s)?;
+    let id=record_trade(&mut db,&input)?;
+    Ok((StatusCode::CREATED,Json(json!({"id":id,"ok":true}))))
+}
+#[derive(Deserialize)]
+pub struct QuoteInput {
+    ticker:String,price:i64,as_of:String
+}
+fn record_quote(db:&Connection,input:&QuoteInput)->ApiResult<()>{
+    personal_account(db)?;
+    let ticker=valid_ticker(&input.ticker)?;
+    let date=valid_date(&input.as_of)?;
+    if !(1..=MAX_IDR).contains(&input.price){
+        return Err(invalid("Price must be a positive whole rupiah amount"))
+    }
+    let present:Option<String>=db.query_row(
+        "SELECT ticker FROM investment_assets WHERE ticker=?1",[&ticker],
+        |r|r.get(0)).optional()?;
+    if present.is_none(){return Err(invalid("Record a trade for this IDX ticker first"))}
+    db.execute("INSERT INTO investment_quotes(ticker,price_per_share,price_as_of,source,recorded_at) \
+                VALUES(?1,?2,?3,'manual',?4) \
+                ON CONFLICT(ticker) DO UPDATE SET \
+                  price_per_share=excluded.price_per_share,price_as_of=excluded.price_as_of, \
+                  source='manual',recorded_at=excluded.recorded_at",
+        params![ticker,input.price,date,Utc::now().to_rfc3339()])?;
+    Ok(())
+}
+pub async fn create_quote(State(s):State<AppState>,Json(input):Json<QuoteInput>)
+    ->ApiResult<Json<Value>>{
+    let db=lock(&s)?;
+    record_quote(&db,&input)?;
+    Ok(Json(json!({"ok":true,"source":"manual","is_live":false})))
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn fixture()->(Connection,i64,i64){
+        let db=Connection::open_in_memory().unwrap();
+        crate::initialize(&db).unwrap();
+        db.execute("UPDATE settings SET value='personal' WHERE key='data_mode'",[]).unwrap();
+        db.execute("INSERT INTO investment_accounts(id,broker_code,account_type,updated_at) \
+            VALUES(1,'XC','personal','2026-11-01T00:00:00Z')",[]).unwrap();
+        let a=add_participant(&db,&ParticipantInput{name:"Investor A".into()}).unwrap();
+        let b=add_participant(&db,&ParticipantInput{name:"Investor B".into()}).unwrap();
+        (db,a,b)
+    }
+    fn funds(db:&mut Connection,a:i64,b:i64){
+        record_cash(db,&CashInput{request_id:"fund-00000001".into(),participant_id:a,
+            direction:"contribution".into(),amount:5_000_000,date:"2026-11-01".into(),
+            note:String::new()}).unwrap();
+        record_cash(db,&CashInput{request_id:"fund-00000002".into(),participant_id:b,
+            direction:"contribution".into(),amount:3_000_000,date:"2026-11-01".into(),
+            note:String::new()}).unwrap();
+    }
+    fn trade(db:&mut Connection,a:i64,b:i64,side:&str,request_id:&str,lots_a:i64,lots_b:i64,
+        price:i64,fee:i64,date:&str)->ApiResult<i64>{
+        record_trade(db,&TradeInput{
+            request_id:request_id.into(),side:side.into(),ticker:"BBCA".into(),
+            date:date.into(),price,lots:lots_a+lots_b,fee,note:"Test only".into(),
+            allocations:vec![
+                AllocationInput{participant_id:a,lots:lots_a},
+                AllocationInput{participant_id:b,lots:lots_b}
+            ],
+        })
+    }
+    #[test]
+    fn weighted_cost_basis_lots_and_realized_profit_are_individual(){
+        let(mut db,a,b)=fixture();funds(&mut db,a,b);
+        let buy=trade(&mut db,a,b,"buy","trade-buy-000001",6,4,5_000,10_000,"2026-11-02").unwrap();
+        assert_eq!(record_trade(&mut db,&TradeInput{
+            request_id:"trade-buy-000001".into(),side:"buy".into(),ticker:"BBCA".into(),
+            date:"2026-11-02".into(),price:5_000,lots:10,fee:10_000,
+            note:"Test only".into(),allocations:vec![AllocationInput{participant_id:a,lots:6},
+                AllocationInput{participant_id:b,lots:4}]
+        }).unwrap(),buy);
+        assert_eq!(trade_rows(&db).unwrap().len(),1);
+        assert_eq!(overview(&db).unwrap().cash_total,2_990_000);
+        record_quote(&db,&QuoteInput{ticker:"BBCA".into(),price:5_500,as_of:"2026-11-03".into()}).unwrap();
+        let initial=overview(&db).unwrap();
+        assert_eq!(initial.market_value,Some(5_500_000));
+        assert_eq!(initial.unrealized_pnl,Some(490_000));
+        assert_eq!(initial.equity_total,Some(8_490_000));
+        trade(&mut db,a,b,"sell","trade-sell-00001",2,2,6_000,4_000,"2026-11-04").unwrap();
+        let result=overview(&db).unwrap();
+        assert_eq!(result.cash_total,5_386_000);
+        assert_eq!(result.cost_basis_total,3_006_000);
+        assert_eq!(result.realized_pnl,392_000);
+        assert_eq!(result.unrealized_pnl,Some(294_000));
+        assert_eq!(result.equity_total,Some(8_686_000));
+        assert_eq!(result.holdings.len(),2);
+        let one=result.holdings.iter().find(|h|h.participant_id==a).unwrap();
+        let two=result.holdings.iter().find(|h|h.participant_id==b).unwrap();
+        assert_eq!((one.lots,one.cost_basis,one.realized_pnl),(4,2_004_000,196_000));
+        assert_eq!((two.lots,two.cost_basis,two.realized_pnl),(2,1_002_000,196_000));
+        let sells=trade_rows(&db).unwrap();
+        assert_eq!(sells[0].allocations.iter().map(|a|a.lots).sum::<i64>(),4);
+        assert_eq!(sells[0].allocations.iter().map(|a|a.fee).sum::<i64>(),4_000);
+    }
+    #[test]
+    fn no_fabricated_market_valuation_without_manual_quote(){
+        let(mut db,a,b)=fixture();funds(&mut db,a,b);
+        trade(&mut db,a,b,"buy","buy-missing-quote",6,4,5_000,0,"2026-11-02").unwrap();
+        let state=overview(&db).unwrap();
+        assert!(state.market_value.is_none());
+        assert!(state.unrealized_pnl.is_none());
+        assert_eq!(state.unpriced_tickers,vec!["BBCA".to_string()]);
+        assert_eq!(state.participants[0].total_equity,None);
+    }
+    #[test]
+    fn rejected_over_sell_over_budget_over_allocation_and_old_trade(){
+        let(mut db,a,b)=fixture();funds(&mut db,a,b);
+        assert!(trade(&mut db,a,b,"buy","overspend-a001",60,40,5_000,0,"2026-11-02").is_err());
+        assert!(trade(&mut db,a,b,"sell","sell-none-0001",1,1,5_000,0,"2026-11-02").is_err());
+        assert_eq!(trade_rows(&db).unwrap().len(),0);
+        trade(&mut db,a,b,"buy","accepted-buy001",6,4,5_000,0,"2026-11-02").unwrap();
+        assert!(trade(&mut db,a,b,"sell","oversell-b001",7,1,5_000,0,"2026-11-03").is_err());
+        assert!(trade(&mut db,a,b,"buy","backdate-buy001",1,1,5_000,0,"2026-11-01").is_err());
+        assert_eq!(trade_rows(&db).unwrap().len(),1);
+        assert_eq!(overview(&db).unwrap().holdings.iter().map(|h|h.lots).sum::<i64>(),10);
+    }
+    #[test]
+    fn cash_withdrawal_is_bounded_and_idempotent(){
+        let(mut db,a,b)=fixture();funds(&mut db,a,b);
+        let request=CashInput{request_id:"withdraw-idem-001".into(),participant_id:a,
+            direction:"withdrawal".into(),amount:1_000_000,date:"2026-11-04".into(),
+            note:"Test withdrawal".into()};
+        let id=record_cash(&mut db,&request).unwrap();
+        assert_eq!(id,record_cash(&mut db,&request).unwrap());
+        assert_eq!(overview(&db).unwrap().cash_total,7_000_000);
+        assert!(record_cash(&mut db,&CashInput{amount:6_000_000,
+            request_id:"withdraw-too-much".into(),..request}).is_err());
+        assert_eq!(cash_rows(&db).unwrap().len(),3);
+    }
+    #[test]
+    fn full_sale_removes_basis_and_preserves_realized_pnl(){
+        let(mut db,a,b)=fixture();funds(&mut db,a,b);
+        trade(&mut db,a,b,"buy","buy-before-sale1",6,4,5_000,0,"2026-11-02").unwrap();
+        trade(&mut db,a,b,"sell","sell-entire-pos",6,4,4_000,0,"2026-11-03").unwrap();
+        let state=overview(&db).unwrap();
+        assert_eq!(state.holdings.len(),0);
+        assert_eq!(state.cost_basis_total,0);
+        assert_eq!(state.realized_pnl,-1_000_000);
+        assert_eq!(state.cash_total,7_000_000);
+        assert_eq!(state.market_value,Some(0));
+    }
+}
+
+
+#[cfg(test)]
+mod xlsx_tests{
+    use super::*;
+    #[test]
+    fn structured_xlsx_snapshot_is_real_zip_and_safe_when_no_positions(){
+        let db=Connection::open_in_memory().unwrap();
+        crate::initialize(&db).unwrap();
+        db.execute("UPDATE settings SET value='personal' WHERE key='data_mode'",[]).unwrap();
+        db.execute("INSERT INTO investment_accounts(id,broker_code,account_type,updated_at) \
+            VALUES(1,'XC','personal','2026-11-01')",[]).unwrap();
+        let bytes=report_bytes(&db).unwrap();
+        assert!(bytes.starts_with(b"PK\x03\x04"));
+        assert!(bytes.len()>8000);
+        std::fs::write("/tmp/pennyglide_investment_report_test.xlsx",&bytes).unwrap();
+    }
+}
+// Excel snapshot export. The figures derive from the same authoritative
+// internal ledger used in the UI. This is NOT a regulated audited statement.
+use axum::{body::Body,http::{header,HeaderMap,HeaderValue},response::{IntoResponse,Response}};
+use rust_xlsxwriter::{ExcelDateTime,Format,FormatAlign,Workbook,Worksheet,XlsxError};
+
+fn xlsx_error(_:XlsxError)->ApiError{
+    ApiError(StatusCode::INTERNAL_SERVER_ERROR,"Could not generate the local Excel report".into())
+}
+impl From<XlsxError> for ApiError {
+    fn from(error:XlsxError)->Self{xlsx_error(error)}
+}
+pub(crate) fn excel_title(ws:&mut Worksheet,title:&str,subtitle:&str,last_col:u16)->Result<(),XlsxError>{
+    let heading=Format::new().set_background_color("#12243C").set_font_color("#FFFFFF")
+        .set_font_size(17).set_bold().set_align(FormatAlign::Left);
+    let sub=Format::new().set_font_color("#526278").set_font_size(10);
+    ws.merge_range(0,0,1,last_col,title,&heading)?;
+    ws.merge_range(2,0,2,last_col,subtitle,&sub)?;
+    ws.set_row_height(0,24)?;
+    ws.set_row_height(1,24)?;
+    ws.set_row_height(2,23)?;
+    ws.set_zoom(90);
+    ws.set_header("&CPENNYGLIDE | LAPORAN INTERNAL");
+    ws.set_footer("&LPennyglide - Internal only&RHalaman &P dari &N");
+    Ok(())
+}
+pub(crate) fn excel_headers(ws:&mut Worksheet,row:u32,values:&[&str])->Result<(),XlsxError>{
+    let fmt=Format::new().set_background_color("#203D5F").set_font_color("#FFFFFF")
+        .set_bold().set_font_size(10).set_text_wrap()
+        .set_align(FormatAlign::Center);
+    for(col,val)in values.iter().enumerate(){
+        ws.write_string_with_format(row,col as u16,*val,&fmt)?;
+    }
+    ws.set_row_height(row,32)?;
+    Ok(())
+}
+pub(crate) fn excel_text(ws:&mut Worksheet,row:u32,col:u16,value:&str)->Result<(),XlsxError>{
+    let fmt=Format::new().set_font_color("#263348").set_font_size(10);
+    ws.write_string_with_format(row,col,value,&fmt)?;Ok(())
+}
+pub(crate) fn excel_money(ws:&mut Worksheet,row:u32,col:u16,amount:i64)->Result<(),XlsxError>{
+    let fmt=Format::new().set_num_format(r#""Rp" #,##0;[Red]("Rp" #,##0);"-""#)
+        .set_font_color("#263348").set_align(FormatAlign::Right);
+    ws.write_number_with_format(row,col,amount as f64,&fmt)?;Ok(())
+}
+pub(crate) fn excel_integer(ws:&mut Worksheet,row:u32,col:u16,value:i64)->Result<(),XlsxError>{
+    let fmt=Format::new().set_num_format("#,##0;[Red](#,##0);-")
+        .set_align(FormatAlign::Right);
+    ws.write_number_with_format(row,col,value as f64,&fmt)?;Ok(())
+}
+pub(crate) fn excel_date(ws:&mut Worksheet,row:u32,col:u16,date:&str)->Result<(),XlsxError>{
+    let parsed=ExcelDateTime::parse_from_str(date)?;
+    let fmt=Format::new().set_num_format("dd mmm yyyy");
+    ws.write_datetime_with_format(row,col,&parsed,&fmt)?;Ok(())
+}
+pub(crate) fn excel_optional_money(ws:&mut Worksheet,row:u32,col:u16,value:Option<i64>)
+    ->Result<(),XlsxError>{
+    if let Some(amount)=value{excel_money(ws,row,col,amount)}
+    else{excel_text(ws,row,col,"N/A — belum ada harga")}
+}
+fn report_bytes(db:&Connection)->ApiResult<Vec<u8>>{
+    personal_account(db)?;
+    let overview=overview(db)?;
+    let trades=trade_rows(db)?;
+    let cash_events=cash_rows(db)?;
+    let now=Utc::now().format("%d %b %Y · %H:%M UTC").to_string();
+    let account:Option<String>=db.query_row(
+        "SELECT broker_code FROM investment_accounts WHERE id=1",[],|r|r.get(0)).optional()?;
+    let broker=account.unwrap_or_else(||"XC".to_owned());
+    let mut wb=Workbook::new();
+    let subtitle=format!("Tanggal laporan: {now} | Broker: {broker} | IDR | CATATAN INTERNAL — BELUM DIAUDIT");
+    {
+        let ws=wb.add_worksheet();ws.set_name("Ringkasan")?;
+        excel_title(ws,"LAPORAN POSISI INVESTASI BERSAMA",&subtitle,8)?;
+        ws.set_column_width(0,35)?;ws.set_column_width(1,24)?;
+        for col in 2..=8{ws.set_column_width(col,16)?;}
+        excel_headers(ws,4,&["POSISI AKUN","NILAI / STATUS"])?;
+        let notes=[
+            ("Jumlah peserta",Some(overview.participants.len() as i64),false),
+            ("Jumlah transaksi beli/jual",Some(overview.trade_count as i64),false),
+            ("Kas virtual gabungan (IDR)",Some(overview.cash_total),true),
+            ("Sisa cost basis saham (IDR)",Some(overview.cost_basis_total),true),
+            ("Nilai pasar posisi (IDR)",overview.market_value,true),
+            ("P/L belum direalisasi (IDR)",overview.unrealized_pnl,true),
+            ("P/L sudah direalisasi (IDR)",Some(overview.realized_pnl),true),
+            ("Ekuitas portofolio simulasi (IDR)",overview.equity_total,true),
+        ];
+        for(i,(label,value,money))in notes.iter().enumerate(){
+            let row=5+i as u32;
+            excel_text(ws,row,0,label)?;
+            if *money{excel_optional_money(ws,row,1,*value)?;}
+            else{excel_integer(ws,row,1,value.unwrap_or(0))?;}
+            ws.set_row_height(row,23)?;
+        }
+        let note=Format::new().set_background_color("#ECF2F7")
+            .set_font_color("#34445A").set_text_wrap().set_font_size(10);
+        ws.merge_range(15,0,17,8,
+            "Sumber data: pencatatan internal Pennyglide. Kuotasi pasar hanya harga MANUAL yang diinput pengguna; bukan harga real-time BEI. Nilai pasar/ekuitas ditampilkan N/A apabila ada ticker yang belum memiliki harga. Total aset gabungan bukan otomatis kekayaan pribadi pemegang rekening.",
+            &note)?;
+        ws.merge_range(19,0,20,8,
+            "LAPORAN INTERNAL — bukan laporan audit, konfirmasi resmi sekuritas, bukti kepemilikan efek pihak lain, atau pengesahan pengelolaan dana pihak ketiga.",
+            &note)?;
+        ws.set_freeze_panes(5,0)?;
+    }
+    {
+        let ws=wb.add_worksheet();ws.set_name("Per Investor")?;
+        excel_title(ws,"RINGKASAN POSISI PER INVESTOR",&subtitle,7)?;
+        for(col,width)in [12.,28.,22.,23.,23.,25.,24.,23.].iter().enumerate(){
+            ws.set_column_width(col as u16,*width)?;
+        }
+        excel_headers(ws,5,&["ID","Alias peserta","Kas virtual (IDR)","Cost basis (IDR)",
+            "Nilai pasar (IDR)","P/L belum realisasi (IDR)","P/L realisasi (IDR)","Ekuitas (IDR)"])?;
+        for(i,person)in overview.participants.iter().enumerate(){
+            let row=6+i as u32;
+            excel_integer(ws,row,0,person.id)?;
+            excel_text(ws,row,1,&person.name)?;
+            excel_money(ws,row,2,person.cash_balance)?;
+            excel_money(ws,row,3,person.remaining_cost_basis)?;
+            excel_optional_money(ws,row,4,person.market_value)?;
+            excel_optional_money(ws,row,5,person.unrealized_pnl)?;
+            excel_money(ws,row,6,person.realized_pnl)?;
+            excel_optional_money(ws,row,7,person.total_equity)?;
+        }
+        if !overview.participants.is_empty(){
+            ws.autofilter(5,0,5+overview.participants.len() as u32,7)?;
+        }
+        ws.set_freeze_panes(6,2)?;
+    }
+    {
+        let ws=wb.add_worksheet();ws.set_name("Kepemilikan")?;
+        excel_title(ws,"RINCIAN LOT DAN POSISI SAHAM",&subtitle,10)?;
+        for(col,width)in [27.,14.,12.,15.,22.,22.,21.,23.,25.,23.,21.].iter().enumerate(){
+            ws.set_column_width(col as u16,*width)?;
+        }
+        excel_headers(ws,5,&["Peserta","Ticker","Lot","Lembar","Cost basis (IDR)",
+            "Harga rata-rata (IDR/lembar)","Harga pasar manual (IDR/lembar)",
+            "Nilai pasar (IDR)","P/L belum realisasi (IDR)",
+            "P/L realisasi ticker (IDR)","Tanggal harga"])?;
+        for(i,h)in overview.holdings.iter().enumerate(){
+            let row=6+i as u32;
+            excel_text(ws,row,0,&h.participant)?;
+            excel_text(ws,row,1,&h.ticker)?;
+            excel_integer(ws,row,2,h.lots)?;
+            excel_integer(ws,row,3,h.shares)?;
+            excel_money(ws,row,4,h.cost_basis)?;
+            // A displayed rounded average is informational only. All calculations
+            // are carried out from exact integer remaining cost basis.
+            let avg=Format::new().set_num_format(r#""Rp" #,##0.00;[Red]("Rp" #,##0.00);"-""#);
+            ws.write_number_with_format(row,5,h.average_price,&avg)?;
+            excel_optional_money(ws,row,6,h.quote)?;
+            excel_optional_money(ws,row,7,h.market_value)?;
+            excel_optional_money(ws,row,8,h.unrealized_pnl)?;
+            excel_money(ws,row,9,h.realized_pnl)?;
+            if let Some(date)=&h.quote_date{excel_date(ws,row,10,date)?;}
+            else{excel_text(ws,row,10,"Belum ada")?;}
+        }
+        if !overview.holdings.is_empty(){ws.autofilter(5,0,5+overview.holdings.len() as u32,10)?;}
+        ws.set_freeze_panes(6,2)?;
+    }
+    {
+        let ws=wb.add_worksheet();ws.set_name("Per Ticker")?;
+        excel_title(ws,"REKAP KEPEMILIKAN PER PERUSAHAAN",&subtitle,8)?;
+        for(col,width)in [17.,17.,19.,20.,26.,26.,26.,23.,21.].iter().enumerate(){
+            ws.set_column_width(col as u16,*width)?;
+        }
+        excel_headers(ws,5,&["Ticker","Total lot","Total lembar","Jumlah investor",
+            "Cost basis (IDR)","Nilai pasar (IDR)","P/L belum realisasi (IDR)",
+            "Harga per lembar (IDR)","Tanggal harga"])?;
+        let mut groups:BTreeMap<String,(i64,i64,i64,i64,Option<i64>,Option<i64>,Option<i64>,Option<String>)>
+            =BTreeMap::new();
+        for h in &overview.holdings{
+            let entry=groups.entry(h.ticker.clone()).or_insert(
+                (0,0,0,0,Some(0),Some(0),h.quote,h.quote_date.clone()));
+            entry.0+=h.lots;
+            entry.1+=h.shares;
+            entry.2+=1;
+            entry.3=entry.3.checked_add(h.cost_basis)
+                .ok_or_else(||invalid("Group basis overflow"))?;
+            entry.4=match(entry.4,h.market_value){
+                (Some(a),Some(b))=>a.checked_add(b),
+                _=>None,
+            };
+            entry.5=match(entry.5,h.unrealized_pnl){
+                (Some(a),Some(b))=>a.checked_add(b),
+                _=>None,
+            };
+        }
+        for(i,(ticker,(lots,shares,owners,basis,market,pnl,price,price_date)))
+            in groups.iter().enumerate(){
+            let row=6+i as u32;
+            excel_text(ws,row,0,ticker)?;
+            excel_integer(ws,row,1,*lots)?;
+            excel_integer(ws,row,2,*shares)?;
+            excel_integer(ws,row,3,*owners)?;
+            excel_money(ws,row,4,*basis)?;
+            excel_optional_money(ws,row,5,*market)?;
+            excel_optional_money(ws,row,6,*pnl)?;
+            excel_optional_money(ws,row,7,*price)?;
+            if let Some(date)=price_date{excel_date(ws,row,8,date)?;}
+            else{excel_text(ws,row,8,"Belum ada")?;}
+        }
+        if !groups.is_empty(){ws.autofilter(5,0,5+groups.len() as u32,8)?;}
+        ws.set_freeze_panes(6,1)?;
+    }
+    {
+        let ws=wb.add_worksheet();ws.set_name("Riwayat Transaksi")?;
+        excel_title(ws,"JURNAL TRANSAKSI SAHAM",&subtitle,9)?;
+        for(col,width)in [19.,14.,16.,13.,23.,20.,24.,25.,43.,12.].iter().enumerate(){
+            ws.set_column_width(col as u16,*width)?;
+        }
+        excel_headers(ws,5,&["Tanggal","Ticker","Sisi","Lot","Harga/lembar (IDR)",
+            "Fee (IDR)","Gross (IDR)","Kas termasuk fee (IDR)","Catatan","ID"])?;
+        for(i,t)in trades.iter().enumerate(){
+            let row=6+i as u32;
+            excel_date(ws,row,0,&t.date)?;
+            excel_text(ws,row,1,&t.ticker)?;
+            excel_text(ws,row,2,if t.side=="buy"{"BELI"}else{"JUAL"})?;
+            excel_integer(ws,row,3,t.lots)?;
+            excel_money(ws,row,4,t.price)?;
+            excel_money(ws,row,5,t.fee)?;
+            let gross=mul(mul(t.lots,LOT_SIZE)?,t.price)?;
+            excel_money(ws,row,6,gross)?;
+            excel_money(ws,row,7,if t.side=="buy"{gross+t.fee}else{gross-t.fee})?;
+            excel_text(ws,row,8,&t.note)?;
+            excel_integer(ws,row,9,t.id)?;
+        }
+        if !trades.is_empty(){ws.autofilter(5,0,5+trades.len() as u32,9)?;}
+        ws.set_freeze_panes(6,2)?;
+    }
+    {
+        let ws=wb.add_worksheet();ws.set_name("Alokasi Lot")?;
+        excel_title(ws,"ALOKASI TRANSAKSI PER PESERTA",&subtitle,9)?;
+        for(col,width)in [14.,20.,15.,13.,28.,13.,14.,20.,24.,24.].iter().enumerate(){
+            ws.set_column_width(col as u16,*width)?;
+        }
+        excel_headers(ws,5,&["ID transaksi","Tanggal","Ticker","Sisi","Peserta",
+            "Lot","Lembar","Fee alokasi (IDR)","Basis terjual (IDR)","Realized P/L (IDR)"])?;
+        let mut idx=0u32;
+        for t in &trades{
+            for allocation in &t.allocations{
+                let row=6+idx;idx+=1;
+                excel_integer(ws,row,0,t.id)?;
+                excel_date(ws,row,1,&t.date)?;
+                excel_text(ws,row,2,&t.ticker)?;
+                excel_text(ws,row,3,if t.side=="buy"{"BELI"}else{"JUAL"})?;
+                excel_text(ws,row,4,&allocation.participant)?;
+                excel_integer(ws,row,5,allocation.lots)?;
+                excel_integer(ws,row,6,allocation.lots*LOT_SIZE)?;
+                excel_money(ws,row,7,allocation.fee)?;
+                excel_money(ws,row,8,allocation.released_basis)?;
+                excel_money(ws,row,9,allocation.realized_pnl)?;
+            }
+        }
+        if idx>0{ws.autofilter(5,0,5+idx,9)?;}
+        ws.set_freeze_panes(6,4)?;
+    }
+    {
+        let ws=wb.add_worksheet();ws.set_name("Mutasi Modal")?;
+        excel_title(ws,"JURNAL KONTRIBUSI DAN PENARIKAN",&subtitle,5)?;
+        for(col,width)in [18.,27.,19.,24.,44.,15.].iter().enumerate(){
+            ws.set_column_width(col as u16,*width)?;
+        }
+        excel_headers(ws,5,&["Tanggal","Peserta","Jenis","Mutasi kas virtual (IDR)",
+            "Catatan","ID"])?;
+        for(i,e)in cash_events.iter().enumerate(){
+            let row=6+i as u32;
+            excel_date(ws,row,0,&e.date)?;
+            excel_text(ws,row,1,&e.participant)?;
+            excel_text(ws,row,2,if e.direction=="contribution"{"SETORAN"}else{"PENARIKAN"})?;
+            excel_money(ws,row,3,if e.direction=="contribution"{e.amount}else{-e.amount})?;
+            excel_text(ws,row,4,&e.note)?;
+            excel_integer(ws,row,5,e.id)?;
+        }
+        if !cash_events.is_empty(){
+            ws.autofilter(5,0,5+cash_events.len() as u32,5)?;
+            let last=6+cash_events.len() as u32;
+            let label=Format::new().set_background_color("#DCE8F1").set_bold();
+            ws.write_string_with_format(last,2,"TOTAL MUTASI",&label)?;
+            let money=Format::new().set_background_color("#DCE8F1").set_bold()
+                .set_num_format(r#""Rp" #,##0;[Red]("Rp" #,##0);"-""#);
+            ws.write_formula_with_format(last,3,
+                rust_xlsxwriter::Formula::new(format!("=SUM(D7:D{})",last)),&money)?;
+        }
+        ws.set_freeze_panes(6,2)?;
+    }
+    {
+        let ws=wb.add_worksheet();ws.set_name("Catatan Laporan")?;
+        excel_title(ws,"CATATAN DAN BATASAN LAPORAN",&subtitle,6)?;
+        ws.set_column_width(0,4)?;
+        for col in 1..=6{ws.set_column_width(col,20)?;}
+        let notes=[
+            ("01 · Ruang lingkup","Laporan hanya menggambarkan catatan internal yang dimasukkan secara manual. Tidak ada sinkronisasi login Ajaib, order bursa, pergerakan RDN, atau pemeriksaan otomatis rekening."),
+            ("02 · Status kepemilikan","Rekening sekuritas secara legal terdaftar atas nama pemegang akun. Alokasi internal kepada peserta tidak membuktikan hak kepemilikan resmi pada KSEI atau menyatakan pengelolaan dana bersama telah memperoleh persetujuan."),
+            ("03 · Pengakuan transaksi","Setoran dan penarikan merupakan pencatatan virtual berdasarkan input operator, bukan bukti transfer bank. Transaksi beli/jual adalah salinan catatan operator, bukan trade confirmation resmi."),
+            ("04 · Metode cost basis","Average cost tertimbang per peserta dan ticker. Biaya pembelian dialokasikan ke cost basis, biaya penjualan mengurangi hasil penjualan; jumlah alokasi lot harus tepat sama dengan lot transaksi."),
+            ("05 · Harga pasar","Harga pasar diisi MANUAL oleh pengguna dan ditampilkan bersama tanggalnya. Jika belum ada harga suatu ticker, nilai pasar dan unrealized P/L yang bergantung padanya dinyatakan N/A; tidak digunakan angka palsu."),
+            ("06 · Rekonsiliasi","Perlu pencocokan periodik ke laporan transaksi, posisi dan kas yang diterbitkan broker. Tidak ada koneksi langsung atau rekonsiliasi otomatis dalam versi ini."),
+            ("07 · Sumber dan mata uang","Mata uang IDR. 1 lot saham IDX diasumsikan setara 100 lembar; tidak mendukung corporate action dan dividen pada tahap ini."),
+            ("08 · Klasifikasi laporan","Ini laporan manajemen internal, bukan laporan keuangan audited, bukan SAK umum, bukan konfirmasi kustodian, dan tidak boleh digunakan untuk menyatakan nilai investasi pihak lain secara resmi."),
+        ];
+        let section=Format::new().set_background_color("#E4EDF4").set_font_color("#19324D").set_bold();
+        let body=Format::new().set_text_wrap().set_font_color("#3C4B5F").set_font_size(10);
+        for(i,(name,description))in notes.iter().enumerate(){
+            let row=5+i as u32*4;
+            ws.merge_range(row,1,row,6,name,&section)?;
+            ws.merge_range(row+1,1,row+3,6,description,&body)?;
+            ws.set_row_height(row,24)?;
+            for r in row+1..=row+3{ws.set_row_height(r,24)?;}
+        }
+        ws.set_freeze_panes(5,0)?;
+    }
+    wb.save_to_buffer().map_err(xlsx_error)
+}
+pub async fn export_report(State(s):State<AppState>)->ApiResult<Response>{
+    let bytes={
+        let db=lock(&s)?;
+        report_bytes(&db)?
+    };
+    let filename=format!("Pennyglide_Laporan_Investasi_{}.xlsx",
+        Local::now().format("%Y%m%d"));
+    let mut headers=HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE,HeaderValue::from_static(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
+    headers.insert(header::CONTENT_DISPOSITION,HeaderValue::from_str(&format!(
+        "attachment; filename=\"{filename}\"")).map_err(|_|invalid("Invalid export file name"))?);
+    headers.insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));
+    Ok((headers,Body::from(bytes)).into_response())
+}

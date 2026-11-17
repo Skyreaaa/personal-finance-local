@@ -10,8 +10,11 @@ This is a local brokerage preference, not an integration with trading platforms.
 - Endpoints: GET /api/investments/brokers, GET /api/investments/account,
   POST /api/investments/account with JSON broker_code=XC.
 - Demo workspace may browse but cannot save a personal brokerage choice.
-- No credentials, passwords, PINs, RDN numbers, cash movements, holdings,
-  investor records, trades or market quotes are read, stored or executed.
+- The brokerage selector never reads or stores brokerage credentials, passwords,
+  PINs or RDN numbers and does not execute trades or transfer money.
+- A separate internal-only investment ledger now stores explicitly entered
+  participant aliases, virtual capital movements, allocated trade records and
+  manual quotes. See [INVESTMENTS_LEDGER.md](INVESTMENTS_LEDGER.md).
 - Existing personal transactions, goals and Gmail sync are not modified.
 
 ## Catalogue methodology
@@ -29,10 +32,12 @@ before real-money use. Values are a static seed, not a real-time OJK API.
 ## Security and pooled funds
 
 A personal brokerage account is legally registered under its holder.
-Selecting a broker does not enable third-party pooled funds or prove that a broker
-permits them. Internal allocation ledgers, legal agreements, trade confirmations,
-reconciliation and compliance reviews are separate phases. Investments is
-only an account setup and portfolio-monitoring foundation now.
+Selecting a broker and keeping an internal allocation ledger do not enable
+third-party pooled funds or prove that the broker permits them.
+Legal agreements, independently verified trade confirmations, broker-statement
+reconciliation and regulatory compliance review remain unresolved.
+Investments currently offers manual bookkeeping and valuation, not actual fund
+custody, brokerage connectivity or order execution.
 
 ## Verification
 - Rust tests cover Ajaib default, personal saving, stored selection,

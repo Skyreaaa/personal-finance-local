@@ -425,3 +425,76 @@
   .investment-save{width:100%}
   .bottom-nav button span{font-size:9px}
 }
+
+
+/* Investment ledger and Excel export — composed with Pennyglide tokens */
+.investment-ledger-section{grid-column:1/-1;display:flex;flex-direction:column;gap:19px;min-width:0}
+.investment-ledger-heading{display:flex;align-items:flex-end;justify-content:space-between;gap:18px}
+.investment-ledger-heading h2{font-size:26px;letter-spacing:-.7px;margin:7px 0}
+.investment-ledger-heading p,.investment-ledger-card p{font-size:12px;line-height:1.65;color:var(--muted)}
+.investment-ledger-actions,.report-export-actions{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.investment-ledger-actions>a,.report-export-actions>a,
+.investment-ledger-actions>button{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:12px 15px;font-size:12px;font-weight:700;min-height:42px;border-radius:11px;text-decoration:none}
+.investment-metric-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+.investment-metric{padding:19px 17px;min-height:112px}
+.investment-metric>span{display:block;font-size:12px;color:var(--muted);margin-bottom:13px}
+.investment-metric>strong{display:block;font-size:clamp(16px,1.6vw,22px);font-variant-numeric:tabular-nums;letter-spacing:-.5px;overflow-wrap:anywhere}
+.investment-ledger-card{padding:25px;min-width:0}
+.investment-ledger-card>h3{font-size:19px;letter-spacing:-.4px;margin:0 0 12px}
+.investment-ledger-card>p{margin:0 0 16px}
+.investment-table-wrap{width:100%;overflow:auto;scrollbar-width:thin}
+.investment-table{width:100%;min-width:820px;border-collapse:collapse;font-size:12px;line-height:1.45}
+.investment-table th{color:var(--muted);font-size:11px;text-align:left;font-weight:750;border-bottom:1px solid var(--subtle);padding:11px 12px;white-space:nowrap}
+.investment-table td{padding:13px 12px;white-space:nowrap;border-bottom:1px solid var(--subtle);font-variant-numeric:tabular-nums}
+.investment-table tr:last-child td{border-bottom:0}
+.investment-table th:not(:first-child),.investment-table td:not(:first-child){text-align:right}
+.investment-table td:nth-child(2){text-align:left}
+.investment-form-grid{display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,1.2fr);gap:18px}
+.investment-ledger-card label{display:flex;flex-direction:column;gap:7px;font-size:12px;font-weight:650;color:var(--muted);margin:12px 0}
+.investment-ledger-card input,.investment-ledger-card select{color:var(--ink);background:var(--surface);border:1px solid var(--subtle);padding:11px 12px;border-radius:10px;min-height:41px;width:100%;font-size:13px;max-width:100%}
+.investment-ledger-card input:focus-visible,.investment-ledger-card select:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.investment-ledger-card button.primary,.investment-ledger-card button.secondary{display:inline-flex;align-items:center;gap:7px;min-height:40px;padding:10px 15px}
+.investment-ledger-card button:disabled{opacity:.5;cursor:not-allowed}
+.investment-form-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.investment-trade-fields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px 15px}
+.investment-allocation-heading{display:flex;justify-content:space-between;align-items:center;margin-top:20px;gap:14px}
+.investment-allocation-heading h4{font-size:14px;margin:0}
+.allocation-balanced{color:var(--green);font-size:12px;font-weight:750}
+.allocation-unbalanced{color:var(--muted);font-size:12px}
+.investment-allocation-list{display:flex;flex-direction:column;gap:6px;margin:7px 0}
+.investment-allocation-row{display:grid;grid-template-columns:minmax(0,2fr) minmax(100px,1fr) auto;gap:12px;align-items:end}
+.investment-remove{margin:12px 0;min-width:42px}
+.investment-add-allocation{margin-bottom:14px}
+.investment-history-row{padding:17px 0;border-top:1px solid var(--subtle)}
+.investment-history-heading{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.investment-history-heading strong{font-size:13px}
+.investment-history-heading span,.investment-trade-parts{font-size:12px;color:var(--muted)}
+.investment-trade-parts{display:flex;gap:10px;flex-wrap:wrap;margin-top:11px}
+.investment-trade-parts span{border:1px solid var(--subtle);padding:6px 9px;border-radius:9px}
+.investment-ledger-disclaimer,.investment-price-warning{font-size:12px;line-height:1.65;color:var(--muted);margin:0}
+.investment-price-warning{border-left:3px solid var(--blue);padding:12px 16px;background:var(--soft);border-radius:4px}
+.investment-metric .negative{color:#B44545}
+.report-export-menu{padding:25px;border:1px solid var(--subtle);border-radius:18px;background:var(--surface);display:flex;align-items:center;justify-content:space-between;gap:24px;margin-bottom:18px}
+.report-export-menu h2{font-size:20px;margin:8px 0}
+.report-export-menu p{font-size:12px;color:var(--muted);line-height:1.5;max-width:620px;margin:0}
+@media(max-width:1080px){
+  .investment-metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .investment-form-grid{grid-template-columns:1fr}
+  .investment-ledger-heading,.report-export-menu{align-items:flex-start;flex-direction:column}
+}
+@media(max-width:620px){
+  .investment-ledger-heading h2{font-size:22px}
+  .investment-ledger-actions,.report-export-actions{width:100%}
+  .investment-ledger-actions>a,.investment-ledger-actions>button,
+  .report-export-actions>a{flex:1;min-width:0}
+  .investment-ledger-card{padding:20px 15px}
+  .investment-trade-fields{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .investment-form-row{grid-template-columns:1fr}
+  .investment-allocation-row{grid-template-columns:minmax(0,2fr) minmax(70px,1fr) auto;gap:7px}
+  .investment-table{min-width:750px}
+}
+
+.investment-ticker-group{padding:14px 0;border-top:1px solid var(--subtle)}
+.investment-ticker-title{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.investment-ticker-title strong{font-size:14px}
+.investment-ticker-title span{color:var(--muted);font-size:12px}

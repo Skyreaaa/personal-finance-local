@@ -21,6 +21,7 @@ sha2 = "0.10"
 url = "2.5"
 dotenvy = "0.15"
 scraper = "0.22"
+rust_xlsxwriter = "0.90"
 
 [profile.release]
 lto = "thin"

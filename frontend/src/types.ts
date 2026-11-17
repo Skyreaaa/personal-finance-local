@@ -29,6 +29,37 @@ export interface InvestmentBrokerCatalogue {
   brokers: InvestmentBroker[]; default_broker_code: string; curated_as_of: string;
   sources: string[]; disclaimer: string;
 }
+export interface InvestmentHolding {
+  participant_id:number;participant:string;ticker:string;shares:number;lots:number;
+  cost_basis:number;average_price:number;realized_pnl:number;quote:number|null;
+  quote_date:string|null;market_value:number|null;unrealized_pnl:number|null;
+}
+export interface InvestmentParticipantSummary {
+  id:number;name:string;cash_balance:number;remaining_cost_basis:number;
+  realized_pnl:number;market_value:number|null;unrealized_pnl:number|null;total_equity:number|null;
+}
+export interface InvestmentOverview {
+  mode:'manual_internal_recordkeeping';disclaimer:string;
+  participants:InvestmentParticipantSummary[];holdings:InvestmentHolding[];
+  cash_total:number;cost_basis_total:number;market_value:number|null;
+  unrealized_pnl:number|null;realized_pnl:number;equity_total:number|null;
+  unpriced_tickers:string[];trade_count:number;
+}
+export interface InvestmentCashEvent {
+  id:number;participant_id:number;participant:string;direction:'contribution'|'withdrawal';
+  amount:number;date:string;note:string;
+}
+export interface InvestmentTradeAllocation {
+  participant_id:number;participant:string;lots:number;fee:number;
+  released_basis:number;realized_pnl:number;
+}
+export interface InvestmentTrade {
+  id:number;date:string;ticker:string;side:'buy'|'sell';lots:number;
+  price:number;fee:number;note:string;allocations:InvestmentTradeAllocation[];
+}
+export interface InvestmentLedger {
+  overview:InvestmentOverview;cash_events:InvestmentCashEvent[];trades:InvestmentTrade[];
+}
 export interface InvestmentBrokerAccount {
   broker_code:string; broker_name:string; legal_name:string;
   selected_by_user:boolean; editable:boolean; account_type:'personal';

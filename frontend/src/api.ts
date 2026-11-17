@@ -1,4 +1,4 @@
-import type { Dashboard, GmailCandidate, GmailStatus, GmailSyncSummary, Goal, MoneyState, Report, Simulation, Transaction, InvestmentBrokerAccount, InvestmentBrokerCatalogue } from './types';
+import type { Dashboard, GmailCandidate, GmailStatus, GmailSyncSummary, Goal, MoneyState, Report, Simulation, Transaction, InvestmentBrokerAccount, InvestmentBrokerCatalogue, InvestmentLedger } from './types';
 
 export async function request<T>(endpoint: string, init?: RequestInit): Promise<T> {
   let response: Response;
@@ -17,6 +17,15 @@ export async function request<T>(endpoint: string, init?: RequestInit): Promise<
 }
 export const api = {
   dashboard: () => request<Dashboard>('/dashboard'),
+  investmentLedger: () => request<InvestmentLedger>('/investments/ledger'),
+  investmentParticipant: (name:string) => request<{id:number;ok:boolean}>(
+    '/investments/participants',{method:'POST',body:JSON.stringify({name})}),
+  investmentCash: (payload:{request_id:string;participant_id:number;direction:'contribution'|'withdrawal';amount:number;date:string;note:string}) =>
+    request<{id:number;ok:boolean}>('/investments/cash',{method:'POST',body:JSON.stringify(payload)}),
+  investmentTrade: (payload:{request_id:string;side:'buy'|'sell';ticker:string;date:string;price:number;lots:number;fee:number;note:string;allocations:{participant_id:number;lots:number}[]}) =>
+    request<{id:number;ok:boolean}>('/investments/trades',{method:'POST',body:JSON.stringify(payload)}),
+  investmentQuote: (payload:{ticker:string;price:number;as_of:string}) =>
+    request<{ok:boolean}>('/investments/quotes',{method:'POST',body:JSON.stringify(payload)}),
   investmentBrokers: () => request<InvestmentBrokerCatalogue>('/investments/brokers'),
   investmentAccount: () => request<InvestmentBrokerAccount>('/investments/account'),
   selectInvestmentBroker: (broker_code: string) => request<InvestmentBrokerAccount>(
