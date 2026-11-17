@@ -28,6 +28,9 @@ export interface GmailStatus {
   enabled: boolean; mode: string; connected: boolean; configured: boolean; personal_mode: boolean;
   senders_configured: boolean; interval_minutes: number; last_sync: string | null;
   pending: number; last_error: string | null; message: string;
+  reconnect_required?:boolean;
+  last_recorded_gmail_transaction?:string | null;
+  import_inactive_30_days?:boolean | null;
 }
 export interface GmailCandidate {
   id: number; date: string; merchant: string; amount: number;

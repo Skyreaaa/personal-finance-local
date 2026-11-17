@@ -29,7 +29,26 @@ for the same client ID. Google may take several minutes to propagate changes.
 
 Important: Gmail read-only is a broad sensitive/restricted scope. Although queries are
 restricted to specific bank senders, OAuth authorizes reading Gmail messages more broadly.
-External + Testing refresh tokens generally expire after seven days; reconnect if needed.
+External + Testing refresh tokens generally expire after seven days, regardless of
+whether notifications arrive. Google—not Pennyglide—controls token expiry and revocation.
+For long-running personal use, evaluate moving the OAuth app to the In production
+publishing status in Google Auth Platform > Audience, following applicable Google
+verification, restricted-scope and publishing requirements. Production removes
+the Testing-specific seven-day expiry limit, but tokens can STILL be revoked,
+invalidated by account/password changes, usage limits or other policies. No code
+can promise a refresh token will never expire.
+
+Rust already automatically refreshes short-lived access tokens while a valid
+refresh token exists. Token storage is now tied to the Google OAuth Client ID
+in Windows Credential Manager; older unbound tokens migrate after a successful
+refresh. A changed client ID or a genuine invalid_grant requires reconnecting.
+Transient Google token endpoint failures (including HTTP 503) do not cause local
+credentials to be deleted or labeled as expired.
+
+Pennyglide separately displays a 30-day import inactivity warning when the
+most recent confirmed Gmail transaction date is more than 30 days ago.
+It is not a logout, cannot control Google token validity and does not mean
+there were no actual bank transactions.
 
 ## 2. Confirm the actual Mandiri sender address
 
@@ -167,6 +186,19 @@ GET /api/gmail/callback; POST /api/gmail/sync; GET /api/gmail/candidates;
 POST /api/gmail/candidates/{id}/approve; POST /api/gmail/candidates/{id}/reject;
 POST /api/gmail/disconnect.
 
+
+## Manual income (without Gmail)
+
+From Overview or Transactions, select Add income in the personal workspace.
+Enter the actual received date, descriptive payer/source, whole-rupiah amount and
+an optional note. The backend validates the input and writes a confirmed
+income transaction with method=Manual and category=Income to the personal
+SQLite ledger only. It updates Available to Spend, Reports and Cash Flow
+without any bank API or Gmail access. A random source identifier distinguishes
+manual entries.
+Do not record transfers between your own accounts as income; doing so falsely
+increases cash flow. If the opening/current balance already includes an incoming
+payment, reconcile carefully to prevent counting it twice.
 
 ## Balance baseline and estimated available funds
 

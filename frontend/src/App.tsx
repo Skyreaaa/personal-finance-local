@@ -45,6 +45,12 @@ const mobileIcons: Record<Page, string> = {
 };
 const mobilePages: Page[] = ['Dashboard', 'Transactions', 'Goals', 'Simulator'];
 const dateLabel = new Intl.DateTimeFormat('en-US', { month: 'short', year: 'numeric' }).format(new Date()).toUpperCase();
+const todayLocal = () => {
+  const date = new Date();
+  const pad = (v: number) => String(v).padStart(2,'0');
+  return String(date.getFullYear())+'-'+pad(date.getMonth()+1)+'-'+pad(date.getDate());
+};
+
 type Theme = 'light' | 'dark';
 type TransitionDocument = Document & { startViewTransition?: (callback: () => void) => { ready: Promise<void> } };
 
@@ -119,6 +125,11 @@ export default function App() {
   const [remember, setRemember] = useState(true);
   const [allocateTo, setAllocateTo] = useState<Goal | null>(null);
   const [allocAmount, setAllocAmount] = useState('100000');
+  const [incomeOpen, setIncomeOpen] = useState(false);
+  const [incomeDate, setIncomeDate] = useState(todayLocal);
+  const [incomeSource, setIncomeSource] = useState('');
+  const [incomeAmount, setIncomeAmount] = useState('');
+  const [incomeNote, setIncomeNote] = useState('');
   const [createGoal, setCreateGoal] = useState(false);
   const [goalName, setGoalName] = useState('');
   const [goalTarget, setGoalTarget] = useState('');
@@ -184,6 +195,13 @@ export default function App() {
     return () => { active = false; };
   }, [page, price, saved, data]);
 
+  function openIncomeForm(){
+    setIncomeDate(todayLocal());
+    setIncomeSource('');
+    setIncomeAmount('');
+    setIncomeNote('');
+    setIncomeOpen(true);
+  }
   function changePage(next: Page) { setPage(next); setDrawer('none'); setMenuOpen(false); window.scrollTo({ top: 0, behavior: 'smooth' }); }
   async function toggleTheme() {
     if (transitioningTheme.current) return;
@@ -397,6 +415,10 @@ export default function App() {
       {error && <div role="alert" className="error-banner"><strong>Action needed:</strong> {error}<button onClick={() => setError('')} aria-label="Dismiss error"><X size={18}/></button></div>}
       {notice && <div role="status" className="notice"><Check size={16} />{notice}</div>}
       {loading ? <div className="loading-view"><RefreshCw className="spin" /> Loading local finance data…</div> : !data ? <div className="connection-view"><Empty title="Local backend unavailable" message="Start the Rust API on port 9998, then refresh this page." /><button className="primary" onClick={() => void reload()}>Retry connection</button></div> : <main className="page-area" key={page}>
+        {page === 'Dashboard' && personalMode && <div className="income-action-strip">
+          <span>Income not notified by Gmail? Add it to your personal ledger.</span>
+          <button className="primary" onClick={openIncomeForm}><Plus size={16}/> Add income</button>
+        </div>}
         {page === 'Dashboard' && <>
           <div className="overview-kpis">
             <button className="card hero-card texture-contour reveal" style={{ '--order': 0 } as CSSProperties} onClick={() => setDrawer('balance')}>
@@ -509,6 +531,10 @@ export default function App() {
           </div>
         </>}
         {page === 'Transactions' && <>
+          {personalMode && <div className="income-action-strip">
+            <span>Record an incoming payment manually. It will be included in your cash flow.</span>
+            <button className="primary" onClick={openIncomeForm}><Plus size={16}/> Add income</button>
+          </div>}
           <div className="transaction-desktop-layout">
             <section className="card review-queue-panel texture-grain reveal" style={{ '--order': 0 } as CSSProperties}>
               <div className="card-top"><div><h2>Needs review</h2><p>Review unrecorded Gmail candidates and uncategorized transactions in one place.</p></div><Pill tone="peach">{pendingTotal} pending</Pill></div>
@@ -613,7 +639,8 @@ export default function App() {
       {drawer === 'reserved' && <><div className="drawer-value">{currency(data.balance.reserved)}</div><p>Virtual goals reserve money within your existing balance, without transferring it.</p>{data.goals.map(g => <DetailRow key={g.id} label={g.name} value={currency(g.allocated)}/>)}<button className="primary" onClick={() => changePage('Goals')}>View goals</button></>}
       {drawer === 'score' && <><div className="drawer-value">{data.score ?? '—'} / 100</div><p>{data.score_disclaimer}. The first-version score uses the recorded surplus-to-income ratio. It is not financial advice or an official rating.</p><DetailRow label="Income" value={currency(totals.income)} /><DetailRow label="Expenses" value={currency(totals.expense)} /></>}
       {drawer === 'sync' && <div className="gmail-drawer">
-        <div className="drawer-value">{gmailStatus?.connected ? 'Gmail authorized' : 'Gmail not linked'}</div>
+        <div className="drawer-value">{gmailStatus?.reconnect_required ? 'Gmail needs reauthorization' :
+          gmailStatus?.connected ? 'Gmail authorized' : 'Gmail not linked'}</div>
         <p>{gmailStatus?.message || data.sync.message}</p>
         {gmailStatus && !gmailStatus.personal_mode && <p className="gmail-error">Real Gmail import is disabled in the demo database. Set PENNYGLIDE_DATA_MODE=personal and PENNYGLIDE_DB_PATH=data/pennyglide-personal.sqlite3 in backend-rust/.env, then restart Rust.</p>}
         <DetailRow label="Mailbox access" value="Read-only Gmail (requires your consent)" />
@@ -621,8 +648,12 @@ export default function App() {
         <DetailRow label="Sender filter" value={gmailStatus?.senders_configured ? 'Configured locally' : 'Not configured — sync blocked'} />
         <DetailRow label="Last email scan" value={gmailStatus?.last_sync ? new Date(gmailStatus.last_sync).toLocaleString() : 'Never'} />
         <DetailRow label="Pending review" value={String(gmailStatus?.pending ?? 0)} />
-        {!gmailStatus?.configured && <p className="gmail-help">Place your Google Desktop OAuth JSON at backend-rust/config/google-oauth-client.json and restart Rust. Never commit credentials to Git.</p>}
-        {gmailStatus?.configured && !gmailStatus.connected && <button className="primary" disabled={gmailBusy} onClick={() => void gmailConnect()}>Connect Gmail with Google OAuth <ArrowRight size={16}/></button>}
+        <DetailRow label="Last recorded Gmail transaction" value={gmailStatus?.last_recorded_gmail_transaction ?? 'None recorded'} />
+        {gmailStatus?.import_inactive_30_days && <p className="gmail-help">
+          No confirmed Gmail transaction dated within the last 30 days. This is an activity warning, not a token expiration or proof of no bank transactions.
+        </p>}
+        {!gmailStatus?.configured && <p className="gmail-help">Place your Google Web Application OAuth JSON at backend-rust/config/google-oauth-client.json and restart Rust. Never commit credentials to Git.</p>}
+        {gmailStatus?.configured && !gmailStatus.connected && <button className="primary" disabled={gmailBusy} onClick={() => void gmailConnect()}>{gmailStatus.reconnect_required ? 'Reconnect Gmail' : 'Connect Gmail with Google OAuth'} <ArrowRight size={16}/></button>}
         {gmailStatus?.connected && <>
           <div className="gmail-actions">
             <button className="primary" disabled={gmailBusy || !gmailStatus.senders_configured || !gmailStatus.personal_mode} onClick={() => void gmailSync()}>Scan Gmail now <RefreshCw size={16}/></button>
@@ -658,6 +689,31 @@ export default function App() {
 
     {review && <Modal title="Review transaction" onClose={() => setReview(null)}><div className="modal-highlight"><strong>{review.merchant}</strong><span>{review.method} · {review.date}</span><h2>−{currency(review.amount)}</h2></div><label>Category<select value={category} onChange={e => setCategory(e.target.value)}><option value="" disabled>Select a category</option>{categoryOptions.map(c => <option key={c}>{c}</option>)}</select></label><label className="checkbox-row"><input type="checkbox" checked={remember} onChange={e => setRemember(e.target.checked)}/> Remember this recipient for future transactions</label><p className="form-note">A recipient can represent more than one purpose. You can edit this rule later.</p><button disabled={busy || !category} className="primary wide" onClick={() => void perform(() => api.correctCategory(review.id, category, remember), remember ? 'Category and merchant rule saved.' : 'Category saved for this transaction.', () => setReview(null))}>Save category <Check size={16}/></button></Modal>}
     {allocateTo && <Modal title={`Allocate to ${allocateTo.name}`} onClose={() => setAllocateTo(null)}><div className="modal-highlight"><span>Available to spend</span><h2>{currency(available)}</h2><small>Allocation is virtual. Your bank balance remains unchanged.</small></div><label>Allocation amount (IDR)<input type="number" min="1" max={available} value={allocAmount} onChange={e => setAllocAmount(e.target.value)} /></label><p className="form-note">After allocation: {currency(Math.max(0, available - Number(allocAmount || 0)))} available.</p><button disabled={busy || Number(allocAmount) <= 0 || Number(allocAmount) > available} className="primary wide" onClick={() => void perform(() => api.allocate(allocateTo.id, Number(allocAmount)), 'Virtual goal allocation recorded.', () => setAllocateTo(null))}>Confirm allocation <ArrowRight size={16}/></button></Modal>}
+    {incomeOpen && <Modal title="Add manual income" onClose={() => !busy && setIncomeOpen(false)}>
+      <p>Record income only after money was actually received. Transfers between your own accounts aren't new income.</p>
+      <label>Date
+        <input type="date" value={incomeDate} max={todayLocal()} onChange={e=>setIncomeDate(e.target.value)} />
+      </label>
+      <label>Source / payer
+        <input value={incomeSource} maxLength={100} placeholder="e.g. Salary, freelance client" onChange={e=>setIncomeSource(e.target.value)}/>
+      </label>
+      <label>Amount (IDR)
+        <input type="number" min="1" max="1000000000000" step="1" inputMode="numeric"
+          value={incomeAmount} placeholder="e.g. 1500000" onChange={e=>setIncomeAmount(e.target.value)}/>
+      </label>
+      <label>Note (optional)
+        <input value={incomeNote} maxLength={250} placeholder="Payment details" onChange={e=>setIncomeNote(e.target.value)}/>
+      </label>
+      <p className="form-note">This creates a confirmed local Income transaction. It increases the estimated balance using your opening balance or reconciliation checkpoint; it does not modify your bank account.</p>
+      <button className="primary wide" disabled={busy || !incomeDate || !incomeSource.trim() ||
+        incomeSource.trim().length < 2 || !Number.isSafeInteger(Number(incomeAmount)) ||
+        Number(incomeAmount) <= 0 || Number(incomeAmount) > 1_000_000_000_000}
+        onClick={() => void perform(
+          () => api.manualIncome({date:incomeDate,source:incomeSource.trim(),amount:Number(incomeAmount),note:incomeNote.trim()}),
+          'Manual income recorded. Cash flow and available balance have been updated.',
+          () => setIncomeOpen(false)
+        )}><Plus size={16}/> Save income</button>
+    </Modal>}
     {createGoal && <Modal title="Create a savings goal" onClose={() => setCreateGoal(false)}><label>Goal name<input value={goalName} placeholder="e.g. New camera" onChange={e => setGoalName(e.target.value)}/></label><label>Target amount (IDR)<input type="number" min="1" value={goalTarget} onChange={e => setGoalTarget(e.target.value)}/></label><p className="form-note">Creating a goal doesn't move money from your bank.</p><button disabled={busy || goalName.trim().length < 2 || Number(goalTarget) <= 0} className="primary wide" onClick={() => void perform(() => api.createGoal(goalName, Number(goalTarget)), 'New goal created.', () => { setCreateGoal(false); setGoalName(''); })}>Create goal</button></Modal>}
     {reconcile && <Modal title="Update balance baseline" onClose={() => setReconcile(false)}>
       <p>Choose whether this is an opening balance before recorded transactions, or a current bank balance already reflecting earlier transactions. Pennyglide does not connect to your bank account.</p>

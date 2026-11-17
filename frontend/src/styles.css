@@ -375,3 +375,15 @@
 .gmail-remember-row input{flex:0 0 auto;width:16px;height:16px;margin:1px 0 0;accent-color:var(--blue,#3857ff)}
 .mobile-gmail-review{display:flex;flex-direction:column;gap:12px;margin:8px 0 20px}
 .mobile-gmail-review .gmail-candidate{width:100%}
+
+
+/* Manual income entry action strip */
+.income-action-strip{display:flex;justify-content:space-between;align-items:center;gap:14px;
+    margin:0 0 16px;padding:12px 18px;border:1px solid var(--subtle);border-radius:15px;
+    color:var(--muted);background:var(--surface);font-size:12px}
+.income-action-strip .primary{display:inline-flex;align-items:center;gap:7px;
+    justify-content:center;flex-shrink:0;min-height:38px}
+@media(max-width:620px){
+  .income-action-strip{flex-direction:column;align-items:stretch}
+  .income-action-strip .primary{width:100%}
+}

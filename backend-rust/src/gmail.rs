@@ -12,7 +12,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, env, sync::Arc, time::{Duration, Instant}};
+use std::{collections::BTreeMap, env, sync::{Arc,atomic::{AtomicBool,Ordering}}, time::{Duration, Instant}};
 use tokio::sync::{Mutex, Semaphore};
 use url::Url;
 
@@ -33,6 +33,7 @@ pub struct GmailService {
     access: Arc<Mutex<Option<AccessToken>>>,
     pub sync_gate: Arc<Semaphore>,
     last_error: Arc<Mutex<Option<String>>>,
+    reconnect_required: Arc<AtomicBool>,
 }
 #[derive(Clone, Deserialize)]
 struct InstalledClient {client_id: String, client_secret: String}
@@ -104,6 +105,38 @@ fn ensure_personal_database(state:&AppState)->ApiResult<()>{
 }
 
 fn storage_entry() -> Result<Entry, keyring::Error> {Entry::new(KEYRING_SERVICE,KEYRING_USER)}
+// Keep existing legacy credentials readable, then migrate to a client-bound
+// format after successful refresh. New credentials cannot be reused with a
+// different OAuth client ID after Google Cloud configuration changes.
+fn client_fingerprint(client_id:&str)->String {
+    Sha256::digest(client_id.as_bytes()).iter().map(|byte|format!("{byte:02x}")).collect()
+}
+fn bind_refresh(refresh:&str,client_id:&str)->String {
+    format!("pennyglide-v1|{}|{}",client_fingerprint(client_id),refresh)
+}
+fn refresh_for_client<'a>(stored:&'a str,client_id:&str)->Result<&'a str,&'static str>{
+    if let Some(payload)=stored.strip_prefix("pennyglide-v1|"){
+        let (fingerprint,refresh)=payload.split_once('|').ok_or("invalid_stored_token")?;
+        if fingerprint!=client_fingerprint(client_id){return Err("oauth_client_changed")}
+        return if refresh.is_empty(){Err("invalid_stored_token")}else{Ok(refresh)}
+    }
+    if stored.trim().is_empty(){Err("invalid_stored_token")}else{Ok(stored)}
+}
+#[derive(Deserialize)]
+struct OAuthRefreshError {error:Option<String>}
+fn oauth_refresh_failure(http:u16,body:&str)->(StatusCode,&'static str,bool){
+    let code=serde_json::from_str::<OAuthRefreshError>(body).ok().and_then(|v|v.error);
+    match code.as_deref(){
+        Some("invalid_grant") => (StatusCode::UNAUTHORIZED,
+            "Google has invalidated the Gmail refresh token. Reconnect Gmail; token lifetime is controlled by Google.",true),
+        Some("invalid_client") => (StatusCode::UNAUTHORIZED,
+            "Google OAuth client configuration is rejected. Check the local client JSON and reconnect.",true),
+        _ if http==429 || http>=500 => (StatusCode::BAD_GATEWAY,
+            "Google token service is temporarily unavailable. Retry later; saved authorization was preserved.",false),
+        _ => (StatusCode::BAD_GATEWAY,
+            "Google rejected token refresh. Check OAuth settings; saved authorization was preserved.",false),
+    }
+}
 fn read_refresh() -> Option<String> {storage_entry().ok()?.get_password().ok().filter(|s| !s.is_empty())}
 fn save_refresh(refresh: &str) -> ApiResult<()> {
     storage_entry().map_err(|_|problem(StatusCode::INTERNAL_SERVER_ERROR,"Windows credential store is unavailable"))?
@@ -117,8 +150,8 @@ fn delete_refresh() -> ApiResult<()> {
     }
 }
 async fn load_refresh() -> Option<String> {tokio::task::spawn_blocking(read_refresh).await.ok().flatten()}
-async fn store_refresh(value:String)->ApiResult<()> {
-    tokio::task::spawn_blocking(move || save_refresh(&value)).await
+async fn store_refresh(value:String,client_id:String)->ApiResult<()> {
+    tokio::task::spawn_blocking(move || save_refresh(&bind_refresh(&value,&client_id))).await
         .map_err(|_|problem(StatusCode::INTERNAL_SERVER_ERROR,"Credential storage task failed"))?
 }
 async fn remove_refresh()->ApiResult<()> {
@@ -161,20 +194,42 @@ impl GmailService {
             access:Arc::new(Mutex::new(None)),
             sync_gate:Arc::new(Semaphore::new(1)),
             last_error:Arc::new(Mutex::new(None)),
+            reconnect_required:Arc::new(AtomicBool::new(false)),
         })
     }
     async fn authorized_token(&self)->ApiResult<String>{
         if let Some(access)=self.access.lock().await.as_ref() {
             if access.expires>Instant::now()+Duration::from_secs(30) {return Ok(access.value.clone())}
         }
-        let client=self.client.as_ref().ok_or_else(||invalid("Configure your local Google Desktop OAuth credentials first"))?;
-        let refresh=load_refresh().await.ok_or_else(||problem(StatusCode::UNAUTHORIZED,"Gmail is not connected; authorize from the app"))?;
+        let client=self.client.as_ref().ok_or_else(||invalid("Configure Google Web OAuth credentials first"))?;
+        let stored=load_refresh().await.ok_or_else(||problem(StatusCode::UNAUTHORIZED,
+            "Gmail is not connected; authorize from the app"))?;
+        let refresh=refresh_for_client(&stored,&client.client_id).map_err(|reason|{
+            self.reconnect_required.store(true,Ordering::Release);
+            if reason=="oauth_client_changed"{
+                problem(StatusCode::UNAUTHORIZED,"Google OAuth client changed. Reconnect Gmail with the current client.")
+            }else{
+                problem(StatusCode::UNAUTHORIZED,"Saved Google credential is invalid. Reconnect Gmail.")
+            }
+        })?;
         let res=self.http.post("https://oauth2.googleapis.com/token")
             .form(&[("client_id",client.client_id.as_str()),("client_secret",client.client_secret.as_str()),
-                ("refresh_token",refresh.as_str()),("grant_type","refresh_token")])
-            .send().await.map_err(|_|problem(StatusCode::BAD_GATEWAY,"Could not refresh Google access token"))?;
-        if !res.status().is_success(){return Err(problem(StatusCode::UNAUTHORIZED,"Google authorization expired or revoked; reconnect Gmail"))}
+                ("refresh_token",refresh),("grant_type","refresh_token")])
+            .send().await.map_err(|_|problem(StatusCode::BAD_GATEWAY,
+                "Google token service is unreachable. Saved authorization was preserved."))?;
+        if !res.status().is_success(){
+            let status=res.status().as_u16();
+            let body=res.text().await.unwrap_or_default();
+            let (http,message,reauth)=oauth_refresh_failure(status,&body);
+            if reauth {self.reconnect_required.store(true,Ordering::Release)}
+            return Err(problem(http,message))
+        }
         let token:GoogleToken=res.json().await.map_err(|_|problem(StatusCode::BAD_GATEWAY,"Invalid OAuth refresh response"))?;
+        self.reconnect_required.store(false,Ordering::Release);
+        // Migrate old unbound tokens only after Google actually accepted them.
+        if !stored.starts_with("pennyglide-v1|"){
+            let _=store_refresh(refresh.to_owned(),client.client_id.clone()).await;
+        }
         if token.access_token.is_empty(){return Err(problem(StatusCode::BAD_GATEWAY,"Google returned no access token"))}
         let expires=Instant::now()+Duration::from_secs(token.expires_in.unwrap_or(3600).saturating_sub(90).max(60));
         *self.access.lock().await=Some(AccessToken{value:token.access_token.clone(),expires});
@@ -184,7 +239,11 @@ impl GmailService {
 pub async fn summary(state:&AppState)->Value{
     let has_client=state.gmail.client.is_some();
     let has_senders=!state.gmail.senders.is_empty();
-    let connected=has_client&&load_refresh().await.is_some();
+    let valid_stored=if let (Some(client),Some(token))=(state.gmail.client.as_ref(),load_refresh().await){
+        refresh_for_client(&token,&client.client_id).is_ok()
+    }else{false};
+    let reconnect_needed=state.gmail.reconnect_required.load(Ordering::Acquire);
+    let connected=has_client&&valid_stored&&!reconnect_needed;
     let personal=ensure_personal_database(state).is_ok();
     let last_sync= {
         let db=lock(state);
@@ -194,20 +253,31 @@ pub async fn summary(state:&AppState)->Value{
         let db=lock(state);
         db.ok().and_then(|db|db.query_row("SELECT COUNT(*) FROM gmail_candidates WHERE status='pending'",[],|r|r.get::<_,i64>(0)).ok()).unwrap_or(0)
     };
+    // Financial activity is an informational signal, NOT a Google token lifetime.
+    // Only recorded/approved Gmail transactions count, never unreviewed emails.
+    let last_recorded_date=lock(state).ok().and_then(|db|db.query_row(
+        "SELECT MAX(date) FROM transactions WHERE source_id LIKE 'gmail:%'",
+        [],|r|r.get::<_,Option<String>>(0)).ok().flatten());
+    let import_inactive_30_days=last_recorded_date.as_deref().and_then(|d|
+        chrono::NaiveDate::parse_from_str(d,"%Y-%m-%d").ok()).map(|date|
+        date<chrono::Local::now().date_naive()-chrono::Duration::days(30));
     let error=state.gmail.last_error.lock().await.clone();
     json!({
         "enabled":connected&&has_senders&&personal,
         "mode":if connected&&has_senders&&personal {"gmail"} else {"demo"},
         "personal_mode":personal,
         "connected":connected,
+        "reconnect_required":reconnect_needed || (has_client&&!valid_stored && load_refresh().await.is_some()),
         "configured":has_client,
         "senders_configured":has_senders,
         "interval_minutes":3,
         "last_sync":last_sync,
         "pending":pending,
+        "last_recorded_gmail_transaction":last_recorded_date,
+        "import_inactive_30_days":import_inactive_30_days,
         "message":if !personal{"Personal database not enabled. Live Gmail sync is blocked to avoid mixing demo and real transactions."}
             else if !has_client{"Google OAuth credentials are not configured on this device"}
-            else if !connected{"Gmail is not connected. No emails were accessed."}
+            else if !connected{"Gmail authorization needs renewal. Reconnect from the app; any recorded transactions are safe."}
             else if !has_senders{"Connected but no verified bank sender allowlist configured. No emails were scanned."}
             else{"Gmail read-only import is active; candidate transactions require review."},
         "last_error":error,
@@ -250,8 +320,16 @@ pub async fn callback(State(state):State<AppState>,Query(q):Query<OAuthCallback>
     if !token.scope.as_deref().unwrap_or_default().split_whitespace().any(|s|s==SCOPE){
         return Err(problem(StatusCode::FORBIDDEN,"Read-only Gmail permission was not granted"))
     }
-    let refresh=token.refresh_token.or(load_refresh().await)
-        .ok_or_else(||problem(StatusCode::UNAUTHORIZED,"No refresh token; revoke earlier consent and reconnect"))?;
+    let refresh=match token.refresh_token {
+        Some(new_token)=>new_token,
+        None=>{
+            let saved=load_refresh().await.ok_or_else(||problem(StatusCode::UNAUTHORIZED,
+                "Google did not issue a refresh token. Reconnect and grant offline access."))?;
+            refresh_for_client(&saved,&client.client_id)
+                .map_err(|_|problem(StatusCode::UNAUTHORIZED,"OAuth client changed; reconnect to obtain new credentials"))?
+                .to_owned()
+        }
+    };
     // Confirm the token is accepted for the current Google account BEFORE saving it.
     let check=state.gmail.http.get("https://gmail.googleapis.com/gmail/v1/users/me/profile")
         .bearer_auth(&token.access_token).send().await.map_err(|_|problem(StatusCode::BAD_GATEWAY,"Could not verify Gmail access"))?;
@@ -260,7 +338,9 @@ pub async fn callback(State(state):State<AppState>,Query(q):Query<OAuthCallback>
     if profile.email_address.as_deref().unwrap_or_default().is_empty(){
         return Err(problem(StatusCode::BAD_GATEWAY,"Google profile did not contain an email address"))
     }
-    store_refresh(refresh).await?;
+    store_refresh(refresh,client.client_id.clone()).await?;
+    state.gmail.reconnect_required.store(false,Ordering::Release);
+    *state.gmail.last_error.lock().await=None;
     *state.gmail.access.lock().await=Some(AccessToken{
         value:token.access_token,
         expires:Instant::now()+Duration::from_secs(token.expires_in.unwrap_or(3600).saturating_sub(90).max(60)),
@@ -270,6 +350,8 @@ pub async fn callback(State(state):State<AppState>,Query(q):Query<OAuthCallback>
 pub async fn disconnect(State(state):State<AppState>)->ApiResult<Json<Value>>{
     // Remove local authorization; approved financial history and local review decisions are retained.
     remove_refresh().await?;
+    state.gmail.reconnect_required.store(false,Ordering::Release);
+    *state.gmail.last_error.lock().await=None;
     *state.gmail.access.lock().await=None;
     *state.gmail.oauth_pending.lock().await=None;
     Ok(Json(json!({"ok":true,"message":"Local Gmail credentials removed. You can also revoke Pennyglide access in your Google Account."})))
@@ -536,6 +618,24 @@ pub fn spawn_poll(state:AppState){
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn refresh_credentials_bind_to_the_google_client_without_exposing_secrets(){
+        let saved=bind_refresh("secret-placeholder","web-client-A");
+        assert_eq!(refresh_for_client(&saved,"web-client-A"),Ok("secret-placeholder"));
+        assert_eq!(refresh_for_client(&saved,"web-client-B"),Err("oauth_client_changed"));
+        assert_eq!(refresh_for_client("older-credential","web-client-A"),Ok("older-credential"));
+        assert!(!saved.contains("web-client-A"));
+    }
+    #[test]
+    fn temporary_google_errors_do_not_revoke_oauth_credentials(){
+        let temporary=oauth_refresh_failure(503,r#"{"error":"temporarily_unavailable"}"#);
+        assert_eq!(temporary.0,StatusCode::BAD_GATEWAY);
+        assert!(!temporary.2);
+        let revoked=oauth_refresh_failure(400,r#"{"error":"invalid_grant","error_description":"private_data"}"#);
+        assert_eq!(revoked.0,StatusCode::UNAUTHORIZED);
+        assert!(revoked.2);
+        assert!(!revoked.1.contains("private_data"));
+    }
     #[test]
     fn supports_web_and_desktop_client_json(){
         let web:CredentialsFile=serde_json::from_str(r#"{"web":{"client_id":"web-client","client_secret":"test-only"}}"#).unwrap();

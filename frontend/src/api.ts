@@ -27,6 +27,10 @@ export const api = {
   gmailApprove: (id: number, category: string, remember_merchant = false) => request<{ ok: boolean }>('/gmail/candidates/' + id + '/approve', { method: 'POST', body: JSON.stringify({ category, remember_merchant }) }),
   gmailReject: (id: number) => request<{ ok: boolean }>('/gmail/candidates/' + id + '/reject', { method: 'POST' }),
   transactions: () => request<Transaction[]>('/transactions'),
+  manualIncome: (entry: {date:string;source:string;amount:number;note:string}) =>
+    request<{ok:boolean;id:number}>('/transactions/income',{
+      method:'POST',body:JSON.stringify(entry),
+    }),
   reports: () => request<Report>('/reports'),
   simulator: (price: number, saved: number, monthly?: number) => request<Simulation>(`/simulator?price=${Math.max(1, Math.round(price))}&saved=${Math.max(0, Math.round(saved))}${monthly === undefined ? '' : `&monthly=${Math.round(monthly)}`}`),
   correctCategory: (id: number, category: string, remember_merchant: boolean) => request<{ ok: boolean }>(`/transactions/${id}/category`, { method: 'PATCH', body: JSON.stringify({ category, remember_merchant }) }),

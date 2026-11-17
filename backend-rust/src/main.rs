@@ -196,6 +196,52 @@ async fn dashboard(State(s):State<AppState>) -> ApiResult<Json<Value>> {
 async fn list_transactions(State(s):State<AppState>) -> ApiResult<Json<Vec<Transaction>>> {
     let db=lock(&s)?;Ok(Json(transactions(&db)?))
 }
+#[derive(Deserialize)]
+struct ManualIncomeInput {
+    date:String,
+    source:String,
+    amount:i64,
+    #[serde(default)]
+    note:String,
+}
+fn save_manual_income(db:&Connection,p:&ManualIncomeInput)->ApiResult<i64>{
+    let mode=setting(db,"data_mode")?.unwrap_or_else(||"demo".into());
+    if mode!="personal"{return Err(ApiError(StatusCode::CONFLICT,
+        "Manual personal income requires the personal workspace; demo data is separate.".into()))}
+    let source=p.source.trim();
+    if source.chars().count()<2 || source.chars().count()>100 ||
+        source.chars().any(|c|c.is_control()) {
+        return Err(invalid("Income source must be 2-100 readable characters"))
+    }
+    if !(1..=1_000_000_000_000i64).contains(&p.amount) {
+        return Err(invalid("Income must be a positive whole rupiah amount"))
+    }
+    let date=NaiveDate::parse_from_str(&p.date,"%Y-%m-%d")
+        .map_err(|_|invalid("Use a valid YYYY-MM-DD date"))?;
+    if date.to_string()!=p.date || date>chrono::Local::now().date_naive() {
+        return Err(invalid("Income date cannot be in the future"))
+    }
+    let note=p.note.trim();
+    if note.chars().count()>250 || note.chars().any(|c|c.is_control()) {
+        return Err(invalid("Income note must be at most 250 readable characters"))
+    }
+    use rand::{rngs::OsRng,RngCore};
+    let mut random=[0u8;16];OsRng.fill_bytes(&mut random);
+    let id=format!("manual:income:{}",random.iter()
+        .map(|part|format!("{part:02x}")).collect::<String>());
+    db.execute("INSERT INTO transactions(source_id,date,merchant,amount,kind,method,category,needs_review,description)         VALUES(?1,?2,?3,?4,'income','Manual','Income',0,?5)",
+        params![id,p.date,source,p.amount,note])?;
+    Ok(db.last_insert_rowid())
+}
+async fn manual_income(
+    State(s):State<AppState>,Json(p):Json<ManualIncomeInput>
+)->ApiResult<(StatusCode,Json<Value>)>{
+    let db=lock(&s)?;
+    let id=save_manual_income(&db,&p)?;
+    Ok((StatusCode::CREATED,Json(json!({"ok":true,"id":id,
+        "message":"Manual income recorded locally; no bank connection was used"}))))
+}
+
 async fn list_goals(State(s):State<AppState>) -> ApiResult<Json<Vec<Goal>>> {
     let db=lock(&s)?;Ok(Json(goals(&db)?))
 }
@@ -452,6 +498,7 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         .route("/api/health",get(health))
         .route("/api/dashboard",get(dashboard))
         .route("/api/transactions",get(list_transactions))
+        .route("/api/transactions/income",post(manual_income))
         .route("/api/transactions/{id}/category",patch(correct_category))
         .route("/api/goals",get(list_goals).post(create_goal))
         .route("/api/goals/{id}/allocate",post(allocate))
@@ -506,6 +553,38 @@ mod tests {
         db.execute("UPDATE settings SET value='personal' WHERE key='data_mode'",[]).unwrap();
         db.execute("UPDATE settings SET value='1700000' WHERE key='account_balance'",[]).unwrap();
         db
+    }
+    #[test]
+    fn manual_income_adds_to_personal_ledger_and_opening_balance(){
+        let db=empty_personal_ledger();
+        let input=ManualIncomeInput{date:"2026-11-10".into(),source:"Contract payment".into(),
+            amount:450_000,note:"Freelance project".into()};
+        let id=save_manual_income(&db,&input).unwrap();
+        let tx=db.query_row("SELECT kind,method,category,needs_review,amount,source_id FROM transactions WHERE id=?1",
+            [id],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,
+                row.get::<_,String>(2)?,row.get::<_,i64>(3)?,
+                row.get::<_,i64>(4)?,row.get::<_,String>(5)?))).unwrap();
+        assert_eq!(tx.0,"income");assert_eq!(tx.1,"Manual");
+        assert_eq!(tx.2,"Income");assert_eq!(tx.3,0);
+        assert_eq!(tx.4,450_000);assert!(tx.5.starts_with("manual:income:"));
+        assert_eq!(money_state(&db).unwrap().available,2_150_000);
+    }
+    #[test]
+    fn manual_income_rejects_invalid_values_and_demo_database(){
+        let db=empty_personal_ledger();
+        let valid=ManualIncomeInput{date:"2026-11-10".into(),source:"Salary".into(),
+            amount:500_000,note:String::new()};
+        assert!(save_manual_income(&db,&ManualIncomeInput{amount:-100,..ManualIncomeInput{
+            date:valid.date.clone(),source:valid.source.clone(),amount:valid.amount,note:String::new()
+        }}).is_err());
+        assert!(save_manual_income(&db,&ManualIncomeInput{date:"2026-13-55".into(),
+            source:valid.source.clone(),amount:valid.amount,note:String::new()}).is_err());
+        assert!(save_manual_income(&db,&ManualIncomeInput{source:" ".into(),
+            date:valid.date.clone(),amount:valid.amount,note:String::new()}).is_err());
+        db.execute("UPDATE settings SET value='demo' WHERE key='data_mode'",[]).unwrap();
+        assert!(save_manual_income(&db,&valid).is_err());
+        let count:i64=db.query_row("SELECT COUNT(*) FROM transactions",[],|r|r.get(0)).unwrap();
+        assert_eq!(count,0);
     }
     #[test]
     fn opening_balance_adds_income_and_subtracts_spending_and_goals(){
