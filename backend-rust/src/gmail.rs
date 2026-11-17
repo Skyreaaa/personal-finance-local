@@ -267,10 +267,42 @@ fn plaintext(message:&Value)->Option<String>{
     }
     recur(message.get("payload")?,0)
 }
+// Google can include an actionable reason in a JSON error. Never expose the raw
+// response body: it could contain mailbox details or other private metadata.
+fn gmail_error_diagnostic(status:u16, body:&str)->String {
+    let value=serde_json::from_str::<Value>(body).ok();
+    let error=value.as_ref().and_then(|v|v.get("error"));
+    let classic=error.and_then(|e|e.get("errors")).and_then(Value::as_array)
+        .and_then(|errors|errors.iter().find_map(|item|item.get("reason").and_then(Value::as_str)));
+    let structured=error.and_then(|e|e.get("details")).and_then(Value::as_array)
+        .and_then(|details|details.iter().find_map(|item|item.get("reason").and_then(Value::as_str)));
+    let reason=classic.or(structured).filter(|s|s.len()<=64
+        && s.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_'||c==b'-'));
+    let action=match reason {
+        Some("accessNotConfigured"|"SERVICE_DISABLED"|"API_DISABLED") =>
+            "Check Gmail API is enabled in the SAME Google Cloud project as the OAuth client JSON.",
+        Some("insufficientPermissions"|"ACCESS_TOKEN_SCOPE_INSUFFICIENT") =>
+            "The Google token lacks Gmail read-only scope. Review consent configuration and reconnect.",
+        Some("rateLimitExceeded"|"userRateLimitExceeded"|"RATE_LIMIT_EXCEEDED"|"QUOTA_EXCEEDED") =>
+            "Google has temporarily limited requests. Wait before retrying.",
+        Some("domainPolicy"|"DOMAIN_POLICY") =>
+            "A Google Workspace domain policy may block Gmail API access.",
+        _ => "Check the Gmail API project, OAuth scope and Google Cloud API error logs.",
+    };
+    match reason {
+        Some(reason)=>format!("Gmail API HTTP {status} (reason: {reason}). {action}"),
+        None=>format!("Gmail API HTTP {status} (reason unavailable). {action}"),
+    }
+}
 async fn gmail_get(service:&GmailService,token:&str,url:&str,query:Vec<(&str,String)>)->ApiResult<Value>{
     let response=service.http.get(url).bearer_auth(token).query(&query).send().await
         .map_err(|_|problem(StatusCode::BAD_GATEWAY,"Could not reach the Gmail API"))?;
-    if !response.status().is_success(){return Err(problem(StatusCode::BAD_GATEWAY,format!("Gmail API returned HTTP {}",response.status().as_u16())))}
+    if !response.status().is_success(){
+        let status=response.status().as_u16();
+        // Read Google's diagnostic privately and surface only a validated reason code.
+        let body=response.text().await.unwrap_or_default();
+        return Err(problem(StatusCode::BAD_GATEWAY,gmail_error_diagnostic(status,&body)));
+    }
     response.json().await.map_err(|_|problem(StatusCode::BAD_GATEWAY,"Could not decode Gmail response"))
 }
 pub async fn sync_inner(state:&AppState)->ApiResult<SyncSummary>{
@@ -408,6 +440,24 @@ mod tests{
     #[test]
     fn redirect_is_exact_local_web_callback_without_trailing_slash(){
         assert_eq!(REDIRECT,"http://127.0.0.1:9998");
+    }
+    #[test]
+    fn google_gmail_api_403_reason_is_actionable_without_leaking_message(){
+        let input=r#"{"error":{"code":403,"message":"Secret data: private mailbox",
+          "errors":[{"reason":"accessNotConfigured"}],"status":"PERMISSION_DENIED"}}"#;
+        let result=gmail_error_diagnostic(403,input);
+        assert!(result.contains("accessNotConfigured"));
+        assert!(result.contains("SAME Google Cloud project"));
+        assert!(!result.contains("Secret data"));
+    }
+    #[test]
+    fn google_structured_reason_and_malicious_reason_are_sanitized(){
+        let structured=r#"{"error":{"details":[{"reason":"SERVICE_DISABLED"}]}}"#;
+        assert!(gmail_error_diagnostic(403,structured).contains("SERVICE_DISABLED"));
+        let malicious=r#"{"error":{"errors":[{"reason":"bad token=private-value"}]}}"#;
+        let result=gmail_error_diagnostic(403,malicious);
+        assert!(result.contains("reason unavailable"));
+        assert!(!result.contains("private-value"));
     }
     #[test]
     fn sender_allowlist_rejects_gmail_search_injection(){
