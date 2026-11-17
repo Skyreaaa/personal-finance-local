@@ -1,0 +1,15 @@
+[package]
+name = "pennyglide-tauri-ipc-poc"
+version = "0.0.1"
+edition = "2021"
+publish = false
+build = "build.rs"
+description = "Isolated synthetic SQLite read-only Tauri IPC experiment"
+
+[build-dependencies]
+tauri-build = { version = "2" }
+
+[dependencies]
+tauri = { version = "2" }
+serde = { version = "1", features = ["derive"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }

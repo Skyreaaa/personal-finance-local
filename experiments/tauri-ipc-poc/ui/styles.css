@@ -1,0 +1,43 @@
+* { box-sizing: border-box; }
+:root { font-family: "Segoe UI", system-ui, sans-serif; color: #17212e;
+  background: #f2f2ed; font-synthesis: none; }
+body { margin: 0; }
+.layout { width: min(100%, 680px); margin: 0 auto; padding: 42px 32px 32px; }
+.eyebrow, .overline { font-size: 10px; font-weight: 700; letter-spacing: .14em;
+  text-transform: uppercase; color: #617184; }
+h1 { margin: 14px 0 12px; max-width: 580px; font-size: clamp(26px, 5vw, 36px);
+  line-height: 1.18; letter-spacing: -.035em; font-weight: 720; }
+.intro { font-size: 13px; line-height: 1.65; max-width: 560px; color: #546271; }
+.snapshot { margin-top: 25px; padding: 24px; border: 1px solid #d6dcd7;
+  border-radius: 10px; background: #fff; }
+.section-head { display: flex; justify-content: space-between; align-items: start; gap: 14px; }
+.overline { margin: 0 0 6px; }
+h2 { margin: 0; font-size: 17px; font-weight: 680; }
+.status { padding: 6px 10px; border: 1px solid #d9e2dd; border-radius: 5px;
+  color: #475c55; font-size: 11px; white-space: nowrap; }
+.amount { font-size: clamp(29px, 6vw, 38px); letter-spacing: -.035em;
+  font-weight: 700; margin: 19px 0; font-variant-numeric: tabular-nums; }
+.details { border-block: 1px solid #e7ebe7; margin: 0 0 20px; padding: 6px 0; }
+.details > div { display: flex; justify-content: space-between; gap: 10px;
+  padding: 9px 0; font-size: 12px; }
+dt { color: #687581; } dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: 600; }
+button { border: none; border-radius: 6px; background: #1b3344; color: #fff;
+  font: inherit; font-size: 13px; font-weight: 650; padding: 12px 17px; cursor: pointer; }
+button:hover:not(:disabled) { background: #2e4f61; }
+button:focus-visible { outline: 3px solid #718fcb; outline-offset: 3px; }
+button:disabled { opacity: .55; cursor: progress; }
+.feedback { margin: 14px 0 0; line-height: 1.5; color: #64727c; font-size: 11px; }
+.footer { margin-top: 22px; color: #78838e; font-size: 11px; }
+@media (max-width: 520px) {
+  .layout { padding: 24px 16px 28px; }
+  .snapshot { padding: 18px; }
+}
+@media (prefers-color-scheme: dark) {
+  :root { background: #121b24; color: #ebeff2; }
+  .intro, .footer, .feedback, .eyebrow, .overline, dt { color: #b4c1ca; }
+  .snapshot { background: #1c2933; border-color: #35444e; }
+  .details { border-color: #35444e; }
+  .status { color: #d1ddd7; border-color: #435d51; }
+  button { background: #55788f; }
+  button:hover:not(:disabled) { background: #6589a0; }
+}

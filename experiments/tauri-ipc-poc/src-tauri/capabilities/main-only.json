@@ -1,0 +1,10 @@
+{
+  "identifier": "main-only",
+  "description": "No network, filesystem or shell plugin permission; core IPC only for the bundled main window.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default"
+  ]
+}

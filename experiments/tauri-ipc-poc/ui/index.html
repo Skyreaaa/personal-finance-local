@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Pennyglide — IPC experiment</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./main.js" defer></script>
+</head>
+<body>
+  <main class="layout">
+    <p class="eyebrow">PENNYGLIDE / DEVELOPMENT EXPERIMENT</p>
+    <h1>Desktop finance, without a local web server.</h1>
+    <p class="intro">This screen proves one thing: a Tauri desktop window can ask
+      Rust to read a separate, synthetic SQLite database through native IPC.
+      It does not connect to any personal account.</p>
+    <section class="snapshot" aria-labelledby="snapshot-title">
+      <div class="section-head">
+        <div>
+          <p class="overline">READ-ONLY · SYNTHETIC DATA</p>
+          <h2 id="snapshot-title">Demo balance</h2>
+        </div>
+        <span class="status" id="status">Not loaded</span>
+      </div>
+      <p class="amount" id="balance">—</p>
+      <dl class="details">
+        <div><dt>Recorded income</dt><dd id="income">—</dd></div>
+        <div><dt>Recorded expenses</dt><dd id="expenses">—</dd></div>
+        <div><dt>Demo transactions</dt><dd id="transaction-count">—</dd></div>
+      </dl>
+      <button id="read-button" type="button">Read via Rust IPC</button>
+      <p class="feedback" id="feedback" role="status" aria-live="polite">
+        No network API, Gmail, broker, or real database connection is used.
+      </p>
+    </section>
+    <p class="footer">Isolated PoC only · No production release · No user data</p>
+  </main>
+</body>
+</html>
