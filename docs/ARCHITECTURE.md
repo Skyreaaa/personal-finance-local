@@ -2,7 +2,7 @@
 
 ## Current
 
-Browser / React (Vite on localhost:5173) → local FastAPI (127.0.0.1:8000) → SQLite `backend/data/pennyglide.sqlite3`.
+Browser / React (Vite on localhost:9999) → Rust Axum API (127.0.0.1:9998) → SQLite `backend-rust/data/pennyglide.sqlite3`. Python FastAPI fallback also uses port 9998 with a separate SQLite database; start only one backend at a time.
 
 Financial primitives:
 

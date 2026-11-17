@@ -352,7 +352,7 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
     initialize(&connection)?;
     let state=AppState{conn:Arc::new(Mutex::new(connection))};
     let cors=CorsLayer::new()
-        .allow_origin(["http://127.0.0.1:5173".parse::<axum::http::HeaderValue>()?, "http://localhost:5173".parse::<axum::http::HeaderValue>()?])
+        .allow_origin(["http://127.0.0.1:9999".parse::<axum::http::HeaderValue>()?, "http://localhost:9999".parse::<axum::http::HeaderValue>()?])
         .allow_methods([Method::GET,Method::POST,Method::PATCH])
         .allow_headers([header::CONTENT_TYPE]);
     let router=Router::new()
@@ -367,7 +367,7 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         .route("/api/reports",get(reports))
         .route("/api/notifications/demo",post(demo_notification))
         .layer(cors).with_state(state);
-    let addr=SocketAddr::from(([127,0,0,1],8000));
+    let addr=SocketAddr::from(([127,0,0,1],9998));
     let listener=tokio::net::TcpListener::bind(addr).await?;
     println!("Pennyglide Rust API at http://{addr} (demo mode; local only)");
     axum::serve(listener,router).await?;

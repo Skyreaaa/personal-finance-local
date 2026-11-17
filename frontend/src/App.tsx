@@ -148,7 +148,7 @@ export default function App() {
       </header>
       {error && <div role="alert" className="error-banner"><strong>Action needed:</strong> {error}<button onClick={() => setError('')} aria-label="Dismiss error"><X size={18}/></button></div>}
       {notice && <div role="status" className="notice"><Check size={16} />{notice}</div>}
-      {loading ? <div className="loading-view"><RefreshCw className="spin" /> Loading local finance data…</div> : !data ? <div className="connection-view"><Empty title="Local backend unavailable" message="Start the Rust API on port 8000, then refresh this page." /><button className="primary" onClick={() => void reload()}>Retry connection</button></div> : <main className="page-area" key={page}>
+      {loading ? <div className="loading-view"><RefreshCw className="spin" /> Loading local finance data…</div> : !data ? <div className="connection-view"><Empty title="Local backend unavailable" message="Start the Rust API on port 9998, then refresh this page." /><button className="primary" onClick={() => void reload()}>Retry connection</button></div> : <main className="page-area" key={page}>
         {page === 'Dashboard' && <>
           <div className="overview-kpis">
             <button className="card hero-card texture-contour reveal" style={{ '--order': 0 } as CSSProperties} onClick={() => setDrawer('balance')}>

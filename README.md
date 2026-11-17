@@ -4,6 +4,12 @@
 
 **Figma design:** https://www.figma.com/design/MzDq8rYFLNJx4vaTOIYTJB
 
+## Local port map (9000–9999)
+
+- Frontend Vite dev and preview: **http://127.0.0.1:9999**.
+- Rust API (or optional Python fallback): **http://127.0.0.1:9998**.
+- Vite proxies /api requests from port 9999 to port 9998. No other app port is required.
+
 ## Rust backend trial (new default for this version)
 
 Rust might reduce backend overhead, but the benefit is unproven for this personal application. The existing Python backend remains as fallback, not deleted.
@@ -25,7 +31,7 @@ npm install
 npm run dev
 ~~~
 
-Open http://127.0.0.1:5173 . The Rust API serves only http://127.0.0.1:8000 and stores SQLite in backend-rust/data/pennyglide.sqlite3 . Do not start both Python and Rust backends on port 8000 at the same time.
+Open http://127.0.0.1:9999 . The Rust API serves only http://127.0.0.1:9998 and stores SQLite in backend-rust/data/pennyglide.sqlite3 . Do not start both Python and Rust backends on port 9998 at the same time.
 
 You can test Rust locally with:
 
@@ -79,7 +85,7 @@ cd backend
 py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+python -m uvicorn app.main:app --host 127.0.0.1 --port 9998 --reload
 ```
 
 If PowerShell blocks venv activation, run `Set-ExecutionPolicy -Scope Process Bypass` in that terminal, then activate again. Or call `.\.venv\Scripts\python.exe` directly without activation.
@@ -92,7 +98,7 @@ npm install
 npm run dev
 ```
 
-Open **http://127.0.0.1:5173** in your browser. The SQLite database is created automatically under `backend/data/` when you start the API. **Keep both terminals open**.
+Open **http://127.0.0.1:9999** in your browser. The SQLite database is created automatically under `backend/data/` when you start the API. **Keep both terminals open**.
 
 ## Legacy Python backend — macOS / Linux
 
@@ -101,7 +107,7 @@ cd backend
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+uvicorn app.main:app --host 127.0.0.1 --port 9998 --reload
 ```
 
 In a separate terminal:
@@ -114,8 +120,8 @@ npm run dev
 
 ## API documentation & tests
 
-- Interactive API: http://127.0.0.1:8000/docs
-- Health check: http://127.0.0.1:8000/api/health
+- Python fallback API docs only: http://127.0.0.1:9998/docs (Rust does not expose /docs)
+- Health check: http://127.0.0.1:9998/api/health
 
 To run Python API tests:
 
@@ -134,7 +140,7 @@ npm run build
 
 ### Try the sample email parser without Gmail credentials
 
-POST to `http://127.0.0.1:8000/api/notifications/demo` (you can use `/docs`) with:
+POST to `http://127.0.0.1:9998/api/notifications/demo` (you can use `/docs`) with:
 
 ```json
 {

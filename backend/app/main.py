@@ -18,7 +18,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 app = FastAPI(title="Pennyglide Local API", version="0.1.0", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:9999", "http://127.0.0.1:9999"],
                    allow_methods=["GET", "POST", "PATCH"], allow_headers=["Content-Type"])
 
 
