@@ -226,7 +226,7 @@ async fn simulator(State(s):State<AppState>,Query(p):Query<SimulatorQuery>) -> A
     let monthly=p.monthly.unwrap_or(t.income.saturating_sub(t.expense).max(0));
     let needed=p.price.saturating_sub(saved).max(0);
     let scenarios=[
-        ("Conservative",(monthly as f64*.7) as i64),
+        ("Conservative",(monthly as f64 * 0.7) as i64),
         ("Realistic",monthly),
         ("Optimistic",(monthly as f64*1.2) as i64),
     ].into_iter().map(|(label,rate)|json!({"label":label,"monthly":rate,"months":months_needed(needed,rate)})).collect::<Vec<_>>();
