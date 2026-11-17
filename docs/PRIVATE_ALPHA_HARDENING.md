@@ -132,3 +132,15 @@ or transaction is silently changed. See
 No public visibility switch, production upload, Gmail credential sharing,
 user-database modification or cloud service has been executed in this
 hardening pass. Local migration code was tested only against synthetic DBs.
+
+## Optional Investments module
+
+The Investments module now defaults to disabled on personal and demo
+workspaces. Users in a personal workspace opt in through Workspace modules;
+disabling it hides desktop/mobile navigation and reports, blocks direct
+Investment HTTP routes and pauses optional EOD polling without deleting any
+portfolio data. The setting is stored in the SQLite settings table.
+The opt-in is **a feature control**, not a separate permissions boundary
+for different users sharing the same operating-system profile.
+Tests cover opt-in persistence across server restart and preserving
+previously entered synthetic investor records after opt-out.

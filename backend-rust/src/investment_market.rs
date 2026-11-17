@@ -289,6 +289,14 @@ async fn fetch_quote(ticker:&str,config:&Config,today:NaiveDate)->Result<EodQuot
     parse_daily_response(ticker,&value,today)
 }
 async fn refresh_inner(s:&AppState)->ApiResult<RefreshResult>{
+    // Background quote polling must not request or change prices when off.
+    {
+        let db=lock(s)?;
+        if !crate::features::investments_enabled(&db)?{
+            return Err(ApiError(StatusCode::CONFLICT,
+                "Investments is disabled".into()))
+        }
+    }
     let config=require_config()?;
     let now=wib_now();
     let mut symbols={
@@ -314,6 +322,13 @@ async fn refresh_inner(s:&AppState)->ApiResult<RefreshResult>{
     for ticker in symbols.into_iter().take(MAX_TICKERS){
         let attempt={
             let db=lock(s)?;
+            // The operator may disable Investments during a refresh.
+            // Stop scheduling additional requests as soon as the opt-out
+            // has been persisted.
+            if !crate::features::investments_enabled(&db)?{
+                result.message="Investments disabled during EOD refresh".into();
+                break
+            }
             if !can_attempt(&db,&ticker,now)?{None}
             else{Some(record_attempt(&db,&ticker,now)?)}
         };
@@ -325,6 +340,12 @@ async fn refresh_inner(s:&AppState)->ApiResult<RefreshResult>{
         let latest_complete=most_recent_completed_session(now);
         let fetched=fetch_quote(&ticker,&config,latest_complete).await;
         let db=lock(s)?;
+        if !crate::features::investments_enabled(&db)?{
+            finish_attempt(&db,attempt_id,"rejected","module_disabled")?;
+            result.rejected+=1;
+            result.message="Investments disabled during EOD refresh".into();
+            break
+        }
         match fetched {
             Ok(quote)=>{
                 if !active_symbols(&db)?.contains(&ticker){
@@ -341,6 +362,7 @@ async fn refresh_inner(s:&AppState)->ApiResult<RefreshResult>{
             }
         }
     }
+    if !result.message.is_empty(){return Ok(result)}
     result.message=if result.attempted==0{
         "No quotes requested (no holdings or still within cooldown).".into()
     }else{

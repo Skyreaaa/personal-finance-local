@@ -94,7 +94,12 @@ export interface InvestmentBrokerAccount {
   connection_status:'not_connected';has_live_broker_connection:boolean;
 }
 
-export type Drawer = 'balance' | 'reserved' | 'score' | 'sync' | 'cashflow' | 'categories' | 'streak' | 'none';
+export type Drawer = 'balance' | 'reserved' | 'score' | 'sync' | 'cashflow' | 'categories' | 'streak' | 'modules' | 'none';
+export interface InvestmentModulePreference {
+  enabled:boolean;
+  can_enable:boolean;
+  data_preserved_on_disable:boolean;
+}
 
 export interface GmailStatus {
   enabled: boolean; mode: string; connected: boolean; configured: boolean; personal_mode: boolean;

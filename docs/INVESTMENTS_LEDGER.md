@@ -6,9 +6,31 @@ These allocations do **not** legally create securities ownership for other peopl
 Verify the brokerage rules and applicable OJK/regulatory requirements **before**
 pooling other people's funds in a personal brokerage account.
 
+## Opt-in workspace module (default OFF)
+
+- **Investments is disabled by default**, even for older local databases
+  that already contain investment records. This is an intentional preference,
+  not an automatic data reset.
+- Open **Workspace modules** (desktop sidebar footer or mobile More menu),
+  then switch Investments **On** in a personal workspace.
+- The investment tab becomes available in desktop and mobile navigation.
+  The brokerage, holdings, EOD status, and investment Excel export
+  remain inaccessible while the module is Off.
+- Switch Off in Workspace modules at any time. Existing brokerage selection,
+  participants, virtual capital, trade allocations, manual prices and
+  audit records are **preserved**, not deleted or reset.
+- The choice is saved under the investments_enabled key of the current
+  local SQLite workspace; it survives browser and Rust restarts.
+- Investment HTTP endpoints (including XLSX export and quote refresh)
+  return HTTP 409 when disabled. Background EOD refresh also pauses.
+  The feature preference endpoint is local-token protected; it is not
+  multi-user authentication. Other finance features work independently.
+- In the demo workspace the toggle remains unavailable to prevent
+  mixing demo figures with actual investment records.
+
 ## What works
 
-On the Investments tab, after saving a supported brokerage selection in the
+On the enabled Investments tab, after saving a supported brokerage selection in the
 personal workspace:
 
 1. Add participant aliases (no identity/bank numbers requested).

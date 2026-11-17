@@ -191,6 +191,17 @@ restore-to-a-new-file CLI workflow. See
 backup instructions and public-release blockers.
 
 
+## Optional Investments module
+
+Investments is **OFF by default**. From **Workspace modules** in the
+desktop sidebar or mobile More menu, a personal-workspace user can explicitly
+enable or disable portfolio tracking. When disabled, Investments disappears
+from navigation, the separate investment Excel export is hidden, investment
+API endpoints return HTTP 409, and the optional EOD poller stops.
+**All previous investment records remain stored** and are available after
+re-enabling. No actual brokerage connection or money transfer is implied.
+See [Investments Ledger](docs/INVESTMENTS_LEDGER.md).
+
 ## Offline Gmail catch-up and local security (Private Alpha)
 
 Pennyglide can be turned off with the laptop. When the Rust API restarts

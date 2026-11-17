@@ -4,6 +4,7 @@ mod gmail;
 mod backup_core;
 mod schema_version;
 mod local_auth;
+mod features;
 mod investments;
 mod investment_ledger;
 mod investment_market;
@@ -637,11 +638,8 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         .allow_origin(["http://127.0.0.1:9999".parse::<axum::http::HeaderValue>()?, "http://localhost:9999".parse::<axum::http::HeaderValue>()?])
         .allow_methods([Method::GET,Method::POST,Method::PATCH])
         .allow_headers([header::CONTENT_TYPE]);
-    let router=Router::new()
-        .route("/api/health",get(health))
-        .route("/api/dashboard",get(dashboard))
-        .route("/api/transactions",get(list_transactions))
-        .route("/api/transactions/income",post(manual_income))
+    // Isolated router: disabling Investments protects direct API and XLSX access.
+    let investments_router=Router::new()
         .route("/api/investments/brokers",get(investments::list_brokers))
         .route("/api/investments/account",get(investments::get_account).post(investments::save_account))
         .route("/api/investments/ledger",get(investment_ledger::get_ledger))
@@ -654,6 +652,15 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         .route("/api/investments/report.xlsx",get(investment_ledger::export_report))
         .route("/api/investments/trades/{id}/reverse",post(investment_ledger::reverse_trade))
         .route("/api/investments/cash/{id}/reverse",post(investment_ledger::reverse_cash))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),features::guard_investments));
+    let router=Router::new()
+        .route("/api/health",get(health))
+        .route("/api/features/investments",
+            get(features::get_investments).post(features::set_investments))
+        .route("/api/dashboard",get(dashboard))
+        .route("/api/transactions",get(list_transactions))
+        .route("/api/transactions/income",post(manual_income))
         .route("/api/transactions/{id}/category",patch(correct_category))
         .route("/api/goals",get(list_goals).post(create_goal))
         .route("/api/goals/{id}/allocate",post(allocate))
@@ -672,6 +679,7 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         .route("/api/gmail/candidates",get(gmail::candidates))
         .route("/api/gmail/candidates/{id}/approve",post(gmail::approve))
         .route("/api/gmail/candidates/{id}/reject",post(gmail::reject))
+        .merge(investments_router)
         .layer(cors)
         .layer(middleware::from_fn_with_state(
             LocalGuardConfig{api_port:port,token:server_token},guard_local_browser))

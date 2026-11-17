@@ -1,4 +1,4 @@
-import type { Dashboard, GmailCandidate, GmailStatus, GmailSyncSummary, Goal, MoneyState, Report, Simulation, Transaction, InvestmentBrokerAccount, InvestmentBrokerCatalogue, InvestmentLedger, InvestmentMarketDataStatus, EodRefreshResult } from './types';
+import type { Dashboard, GmailCandidate, GmailStatus, GmailSyncSummary, Goal, MoneyState, Report, Simulation, Transaction, InvestmentBrokerAccount, InvestmentBrokerCatalogue, InvestmentLedger, InvestmentMarketDataStatus, EodRefreshResult, InvestmentModulePreference } from './types';
 
 export async function request<T>(endpoint: string, init?: RequestInit): Promise<T> {
   let response: Response;
@@ -17,6 +17,10 @@ export async function request<T>(endpoint: string, init?: RequestInit): Promise<
 }
 export const api = {
   dashboard: () => request<Dashboard>('/dashboard'),
+  investmentModule: () => request<InvestmentModulePreference>('/features/investments'),
+  setInvestmentModule: (enabled:boolean) =>
+    request<InvestmentModulePreference>('/features/investments',{
+      method:'POST',body:JSON.stringify({enabled})}),
   investmentLedger: () => request<InvestmentLedger>('/investments/ledger'),
   investmentMarketDataStatus: () =>
     request<InvestmentMarketDataStatus>('/investments/market-data/status'),
