@@ -57,8 +57,19 @@ export interface InvestmentTrade {
   id:number;date:string;ticker:string;side:'buy'|'sell';lots:number;
   price:number;fee:number;note:string;allocations:InvestmentTradeAllocation[];
 }
+export interface InvestmentMarketDataStatus {
+  provider:'manual'; connection_status:'not_connected';live_quotes_enabled:false;
+  refresh_mode:'manual_input_only';disclaimer:string;
+  symbols:{ticker:string;quote_as_of:string|null;source:string|null;
+    recorded_at:string|null;real_time:false}[];
+}
+export interface InvestmentAuditEntry {
+  id:number;event_type:'reverse_trade'|'reverse_cash';target_id:number;
+  recorded_at:string;reason:string;
+}
 export interface InvestmentLedger {
   overview:InvestmentOverview;cash_events:InvestmentCashEvent[];trades:InvestmentTrade[];
+  audit_events:InvestmentAuditEntry[];
 }
 export interface InvestmentBrokerAccount {
   broker_code:string; broker_name:string; legal_name:string;

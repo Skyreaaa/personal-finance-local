@@ -1,7 +1,7 @@
 import {useCallback,useEffect,useMemo,useState} from 'react';
 import {ArrowDownToLine,Check,Plus,RefreshCw,Trash2} from 'lucide-react';
 import {api} from './api';
-import type {InvestmentLedger} from './types';
+import type {InvestmentLedger,InvestmentMarketDataStatus} from './types';
 
 const money=(n:number)=>'Rp '+new Intl.NumberFormat('id-ID',{maximumFractionDigits:0}).format(n);
 const today=()=>{
@@ -15,6 +15,7 @@ type Allocation={participant_id:string;lots:string};
 
 export default function InvestmentsLedgerPanel(){
   const [ledger,setLedger]=useState<InvestmentLedger|null>(null);
+  const [marketStatus,setMarketStatus]=useState<InvestmentMarketDataStatus|null>(null);
   const [loading,setLoading]=useState(true);
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
@@ -38,8 +39,14 @@ export default function InvestmentsLedgerPanel(){
   const [quoteTicker,setQuoteTicker]=useState('');
   const [quotePrice,setQuotePrice]=useState('');
   const [quoteDate,setQuoteDate]=useState(today);
+  const [correction,setCorrection]=useState<{type:'trade'|'cash';id:number;label:string}|null>(null);
+  const [correctionReason,setCorrectionReason]=useState('');
+  const [correctionConfirmed,setCorrectionConfirmed]=useState(false);
   const load=useCallback(async()=>{
-    const next=await api.investmentLedger();
+    const [next,quotes]=await Promise.all([
+      api.investmentLedger(),api.investmentMarketDataStatus()
+    ]);
+    setMarketStatus(quotes);
     setLedger(next);
     if(next.overview.participants.length){
       setCashParticipant(prev=>prev||String(next.overview.participants[0].id));
@@ -56,6 +63,23 @@ export default function InvestmentsLedgerPanel(){
     return()=>{active=false};
   },[load]);
   const participants=ledger?.overview.participants??[];
+  const latestTrade=ledger?.trades[0]?.id??null;
+  const latestCash=ledger?.cash_events.reduce<number|null>((max,c)=>
+    max===null||c.id>max?c.id:max,null)??null;
+  function beginCorrection(type:'trade'|'cash',id:number,label:string){
+    setCorrection({type,id,label});setCorrectionReason('');
+    setCorrectionConfirmed(false);setError('');setNotice('');
+  }
+  async function submitCorrection(){
+    if(!correction || !correctionConfirmed || correctionReason.trim().length<8)return;
+    const action=correction;
+    await perform(()=>action.type==='trade'?
+      api.reverseInvestmentTrade(action.id,correctionReason.trim()):
+      api.reverseInvestmentCash(action.id,correctionReason.trim()),
+      'Record reversed and preserved in the audit history. Enter the corrected record.',()=>{
+        setCorrection(null);setCorrectionReason('');setCorrectionConfirmed(false);
+      });
+  }
   const allocatedLots=allocations.reduce((sum,row)=>sum+(Number(row.lots)||0),0);
   const lotCount=Number(tradeLots);
   const allocationValid=Number.isInteger(lotCount)&&lotCount>0&&allocatedLots===lotCount&&
@@ -112,6 +136,18 @@ export default function InvestmentsLedgerPanel(){
     {error&&<p className="gmail-error" role="alert">{error}</p>}
     {notice&&<p className="investment-saved" role="status">{notice}</p>}
     {ledger&&<>
+      <section className="investment-market-status" aria-label="Market data connection status">
+        <div>
+          <strong>Market data: manual only</strong>
+          <p>Live IDX/Ajaib connection is not configured. Quotes are updated only when you save a price.</p>
+        </div>
+        <div className="investment-market-status-symbols">
+          {marketStatus?.symbols.length===0?<span>No current holdings</span>:
+            marketStatus?.symbols.map(item=><span key={item.ticker}>
+              {item.ticker} · {item.quote_as_of??'No quote'} · {item.source??'Unpriced'}
+            </span>)}
+        </div>
+      </section>
       <div className="investment-metric-grid">
         <article className="card investment-metric"><span>Virtual cash</span>
           <strong>{money(ledger.overview.cash_total)}</strong></article>
@@ -313,6 +349,11 @@ export default function InvestmentsLedgerPanel(){
             <strong>{t.side==='buy'?'BUY':'SELL'} · {t.ticker} · {t.lots} lots</strong>
             <span>{t.date} · {money(t.price)} per share · Fee {money(t.fee)}</span>
           </div>
+          {t.id===latestTrade && <button type="button" className="secondary investment-correction-action"
+            disabled={busy} onClick={()=>beginCorrection('trade',t.id,
+              String(t.side==='buy'?'BUY':'SELL')+' '+t.ticker+' · '+t.lots+' lot')}>
+            Correct last trade
+          </button>}
           <div className="investment-trade-parts">
             {t.allocations.map(a=><span key={a.participant_id}>
               {a.participant}: {a.lots} lots{t.side==='sell'?' · realized '+money(a.realized_pnl):''}
@@ -324,15 +365,55 @@ export default function InvestmentsLedgerPanel(){
       <section className="card investment-ledger-card" aria-label="Capital history">
         <h3>Capital contributions &amp; withdrawals</h3>
         <div className="investment-table-wrap"><table className="investment-table">
-          <thead><tr><th>Date</th><th>Investor</th><th>Movement</th><th>Amount</th><th>Note</th></tr></thead>
+          <thead><tr><th>Date</th><th>Investor</th><th>Movement</th><th>Amount</th><th>Note</th><th>Correction</th></tr></thead>
           <tbody>{ledger.cash_events.map(c=><tr key={c.id}>
             <td>{c.date}</td><td>{c.participant}</td>
             <td>{c.direction==='contribution'?'Contribution':'Withdrawal'}</td>
             <td>{c.direction==='contribution'?'+':'−'}{money(c.amount)}</td>
             <td>{c.note||'—'}</td>
+            <td>{c.id===latestCash && <button type="button" className="secondary investment-correction-action"
+              disabled={busy} onClick={()=>beginCorrection('cash',c.id,
+                c.participant+' · '+money(c.amount))}>
+              Correct
+            </button>}</td>
           </tr>)}</tbody>
         </table></div>
         {ledger.cash_events.length===0&&<p className="investment-form-note">No capital movements recorded.</p>}
+      </section>
+      {correction && <form className="card investment-ledger-card investment-correction-form"
+        aria-label="Confirm audited correction" onSubmit={e=>{e.preventDefault();void submitCorrection()}}>
+        <h3>Reverse the latest {correction.type==='trade'?'trade':'cash movement'}</h3>
+        <p><strong>{correction.label}</strong> · This preserves the original record and writes a dated audit event.
+          The transaction will no longer contribute to current balances. Re-enter corrected data afterward.
+          Later records must be reversed first if they depend on this one.</p>
+        <label>Reason for correction (required)
+          <textarea value={correctionReason} minLength={8} maxLength={240} rows={3}
+            onChange={e=>setCorrectionReason(e.target.value)}
+            placeholder="Explain the incorrect lot, price, allocation or cash entry…" required/>
+        </label>
+        <label className="investment-correction-checkbox">
+          <input type="checkbox" checked={correctionConfirmed}
+            onChange={e=>setCorrectionConfirmed(e.target.checked)}/>
+          I have checked the transaction and understand the reversal recalculates the ledger.
+        </label>
+        <div className="investment-correction-buttons">
+          <button type="submit" className="primary" disabled={busy||!correctionConfirmed||
+            correctionReason.trim().length<8}>Confirm reversal and audit</button>
+          <button type="button" className="secondary" disabled={busy} onClick={()=>
+            setCorrection(null)}>Cancel</button>
+        </div>
+      </form>}
+      <section className="card investment-ledger-card">
+        <h3>Correction audit trail</h3>
+        <p>Reversed entries remain in the local database. Each event records the reason and original snapshot.</p>
+        <div className="investment-table-wrap"><table className="investment-table">
+          <thead><tr><th>UTC timestamp</th><th>Action</th><th>Original ID</th><th>Reason</th></tr></thead>
+          <tbody>{ledger.audit_events.map(a=><tr key={a.id}>
+            <td>{a.recorded_at}</td><td>{a.event_type==='reverse_trade'?'Reverse trade':'Reverse cash'}</td>
+            <td>{a.target_id}</td><td>{a.reason}</td>
+          </tr>)}</tbody>
+        </table></div>
+        {ledger.audit_events.length===0&&<p className="investment-form-note">No corrections recorded.</p>}
       </section>
       <p className="investment-ledger-disclaimer">
         Internal accounting and manual valuation only. This is not an official Ajaib statement,

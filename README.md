@@ -75,7 +75,9 @@ Validation: the current Rust backend and React frontend passed automated unit/bu
 - Purchase simulator: conservative/realistic/optimistic projections based on locally recorded income/expenses.
 - Reports, internal financial wellness estimate (not a credit score), and real streak count based on recorded goal allocations.
 - Investments: selected Indonesian brokerage (default Ajaib), participant aliases, virtual capital ledger, exact buy/sell lot allocations, per-investor weighted-average cost basis and P/L, manually dated stock quotes (not live).
-- Formal-style **Excel XLSX downloads** from Reports: separate personal finance workbook (5 sheets) and internal pooled investment report (8 sheets); neither is audited nor an official statement. See [INVESTMENTS_LEDGER.md](docs/INVESTMENTS_LEDGER.md).
+- Investments corrections: latest-active trade or cash reversal with required reason, original record preserved, virtual balances recomputed and an audit worksheet in Excel; manual quotes keep a revision history.
+- Market data status: manual only. Automatic IDX/Ajaib live, delayed or EOD quotes require a licensed provider. See [INVESTMENTS_MARKET_DATA.md](docs/INVESTMENTS_MARKET_DATA.md).
+- Formal-style **Excel XLSX downloads** from Reports: separate personal finance workbook (5 sheets) and internal pooled investment report (9 sheets, including correction audit); neither is audited nor an official statement. See [INVESTMENTS_LEDGER.md](docs/INVESTMENTS_LEDGER.md).
 - Conservative **local sample-notification parser** and deduplication API, for testing using fictional email strings.
 
 ## NOT built or verified yet
@@ -83,7 +85,7 @@ Validation: the current Rust backend and React frontend passed automated unit/bu
 - End-to-end sign-in with your real Google account and coverage of real Mandiri email formats are **not yet verified**. Rust has OAuth endpoints, three-minute polling, conservative candidate parsing and review; no bank account API is connected.
 - iOS-native application or App Store build. iPhone layout is a responsive web app.
 - Financial advice, accurate credit scoring, production access control, or guaranteed coverage of all banking transactions.
-- Live IDX/Ajaib quotes, brokerage login, real-money transfers, trading orders, third-party legal custody, dividends, corporate actions, broker-statement reconciliation and immutable corrections to investment allocations. These require additional design, licensing or independent broker/compliance verification.
+- Live IDX/Ajaib quotes, brokerage login, real-money transfers, trading orders, third-party legal custody, dividends, corporate actions, broker-statement reconciliation and unrestricted retroactive editing of investment allocations. These require additional design, licensing or independent broker/compliance verification.
 
 ## Prerequisites
 

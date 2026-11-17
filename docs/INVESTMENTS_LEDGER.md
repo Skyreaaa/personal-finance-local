@@ -16,12 +16,20 @@ personal workspace:
 3. Record manual IDX share buys and sells with unit IDR prices, lot totals,
    broker fees, and exact allocations per participant.
 4. Record optional, dated **manual** market quotes. Quotes do not come from
-   IDX, Ajaib, or any real-time API.
+   IDX, Ajaib, or any real-time API. Every saved revision is journaled, and
+   older as-of dates cannot overwrite a newer quote.
 5. View each participant's virtual cash, lots, cost basis, unrealized profit/loss
    when priced, and realized P/L; view consolidated holdings by ticker.
 6. Download a real XLSX workbook in Investments or through Reports.
 7. Download a **separate** personal finance XLSX in Reports, without combining
    all pooled assets with the account holder's personal net worth.
+8. Reverse the **latest active stock trade** or **latest recorded cash movement**
+   with an explicit correction reason and confirmation. Original rows remain
+   stored, and the active ledger is recalculated. Corrections that would leave
+   negative participant virtual cash are rejected. Re-enter corrected details
+   as a new record.
+9. View the correction audit journal and its Excel sheet. This is an
+   application-level local audit, not a cryptographically tamper-proof audit.
 
 ### Important behavior
 
@@ -44,9 +52,12 @@ personal workspace:
 - Request IDs make accidental repeated form submissions idempotent.
 - The brokerage company cannot be switched after trades exist; this avoids
   misrepresenting historic account identity.
-- Dividends, corporate actions, splits, fees/taxes beyond the supplied total
-  broker fee, broker statement reconciliation, adjustments/reversals and
-  actual market data providers are not implemented yet.
+- Dividends, corporate actions, splits, taxes beyond manually supplied
+  broker fees, automated broker reconciliation, unrestricted historical edits
+  and live market data providers are not implemented.
+- Correction is limited to the most recent active trade or cash record;
+  it writes an immutable-in-application reversal entry, UTC timestamp,
+  reason and snapshot of original transaction. Reverse in reverse order.
 - The internal pooled ledger is **not linked automatically** to the main
   personal finance transaction ledger. Doing so without separate liability
   accounting would overstate the owner's wealth or double count transfers.
@@ -55,7 +66,7 @@ personal workspace:
 
 ### Investments: GET /api/investments/report.xlsx
 
-The local browser downloads a workbook with **eight worksheets**:
+The local browser downloads a workbook with **nine worksheets**:
 
 1. Ringkasan — pooled cash, remaining basis, manual valuations and P/L.
 2. Per Investor — participant-level virtual cash, cost basis, value and profit.
@@ -64,7 +75,8 @@ The local browser downloads a workbook with **eight worksheets**:
 5. Riwayat Transaksi — dated buy/sell executions and fees.
 6. Alokasi Lot — per-trade, per-investor allocations and realized basis/P/L.
 7. Mutasi Modal — virtual contributions and withdrawals with a sum formula.
-8. Catatan Laporan — accounting basis, source, risks and limitations.
+8. Audit Koreksi — reason, UTC timestamp, transaction ID and action.
+9. Catatan Laporan — accounting basis, source, risks and limitations.
 
 ### Personal finance: GET /api/reports/export.xlsx
 
@@ -87,6 +99,10 @@ claim of compliance with all financial reporting standards.
 - POST /api/investments/trades — request_id, side, ticker, date, price,
   lots, fee, allocations [{participant_id,lots}], note
 - POST /api/investments/quotes — ticker, price, as_of
+- GET /api/investments/market-data/status — confirms manual-only mode,
+  live connection false and quote dates for active holdings
+- POST /api/investments/trades/{id}/reverse — required reason
+- POST /api/investments/cash/{id}/reverse — required reason
 - GET /api/investments/report.xlsx
 - GET /api/reports/export.xlsx
 
@@ -94,6 +110,14 @@ All routes bind to loopback only and write to local SQLite; do not publish
 the API or expose it over a public tunnel without adding authentication.
 The default Rust port is 9998. PENNYGLIDE_API_PORT can override the port for
 isolated tests but the standard frontend proxy still expects 9998.
+
+## Live and delayed IDX market data
+
+Current status: **NOT CONNECTED**. Prices come exclusively from users.
+The UI shows manual-only market data mode and the price as-of date.
+For a future licensed integration, refresh only distinct held tickers,
+and label quotes live, delayed or EOD based on entitlement and timestamps.
+See [INVESTMENTS_MARKET_DATA.md](INVESTMENTS_MARKET_DATA.md).
 
 ## Tests and scope
 

@@ -1,7 +1,7 @@
 //! Internal pooled-investment accounting. Not an order router, client-asset
 //! custodian, legal ownership record or verified statement from a broker.
 use crate::{invalid,lock,setting,ApiError,ApiResult,AppState};
-use axum::{extract::State,http::StatusCode,Json};
+use axum::{extract::{Path,State},http::StatusCode,Json};
 use chrono::{Local,NaiveDate,Utc};
 use rusqlite::{params,Connection,OptionalExtension};
 use serde::{Deserialize,Serialize};
@@ -57,6 +57,34 @@ pub fn initialize(db:&Connection)->rusqlite::Result<()>{
       released_basis INTEGER NOT NULL DEFAULT 0 CHECK(released_basis>=0),
       realized_pnl INTEGER NOT NULL DEFAULT 0,
       UNIQUE(trade_id,participant_id)
+    );
+    CREATE TABLE IF NOT EXISTS investment_quote_history(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ticker TEXT NOT NULL REFERENCES investment_assets(ticker),
+      price_per_share INTEGER NOT NULL CHECK(price_per_share>0),
+      price_as_of TEXT NOT NULL,
+      source TEXT NOT NULL CHECK(source='manual'),
+      recorded_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_investment_quote_history_ticker
+      ON investment_quote_history(ticker,id);
+    CREATE TABLE IF NOT EXISTS investment_trade_reversals(
+      trade_id INTEGER PRIMARY KEY REFERENCES investment_trades(id),
+      reason TEXT NOT NULL,
+      reversed_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS investment_cash_reversals(
+      cash_event_id INTEGER PRIMARY KEY REFERENCES investment_cash_events(id),
+      reason TEXT NOT NULL,
+      reversed_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS investment_audit_events(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_type TEXT NOT NULL CHECK(event_type IN ('reverse_trade','reverse_cash')),
+      target_id INTEGER NOT NULL,
+      recorded_at TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      original_snapshot TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS investment_quotes(
       ticker TEXT PRIMARY KEY REFERENCES investment_assets(ticker),
@@ -161,7 +189,9 @@ fn accounting(db:&Connection)->ApiResult<Accounting>{
     let mut cash:BTreeMap<i64,i64>=participants.iter().map(|p|(p.id,0)).collect();
     {
         let mut stmt=db.prepare(
-            "SELECT participant_id,direction,amount FROM investment_cash_events ORDER BY event_date,id")?;
+            "SELECT participant_id,direction,amount FROM investment_cash_events c
+             WHERE NOT EXISTS(SELECT 1 FROM investment_cash_reversals r WHERE r.cash_event_id=c.id)
+             ORDER BY event_date,id")?;
         let rows=stmt.query_map([],|r|
             Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?)))?;
         for row in rows {
@@ -187,6 +217,7 @@ fn accounting(db:&Connection)->ApiResult<Accounting>{
             "SELECT t.id,t.ticker,t.side,t.price_per_share,a.participant_id,a.shares,\
                     a.allocated_fee,a.released_basis,a.realized_pnl \
              FROM investment_trades t JOIN investment_trade_allocations a ON a.trade_id=t.id \
+             WHERE NOT EXISTS(SELECT 1 FROM investment_trade_reversals r WHERE r.trade_id=t.id)
              ORDER BY t.trade_date,t.id,a.id")?;
         let rows=stmt.query_map([],|r|Ok((
             r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
@@ -293,6 +324,7 @@ fn cash_rows(db:&Connection)->ApiResult<Vec<CashRow>>{
     let mut stmt=db.prepare(
         "SELECT e.id,e.participant_id,p.name,e.direction,e.amount,e.event_date,e.note \
          FROM investment_cash_events e JOIN investment_participants p ON p.id=e.participant_id \
+         WHERE NOT EXISTS(SELECT 1 FROM investment_cash_reversals r WHERE r.cash_event_id=e.id)
          ORDER BY e.event_date DESC,e.id DESC")?;
     let rows=stmt.query_map([],|r|Ok(CashRow{
         id:r.get(0)?,participant_id:r.get(1)?,participant:r.get(2)?,
@@ -314,7 +346,9 @@ pub struct TradeRow{
 fn trade_rows(db:&Connection)->ApiResult<Vec<TradeRow>>{
     let mut stmt=db.prepare(
         "SELECT id,trade_date,ticker,side,shares,price_per_share,fee,note \
-         FROM investment_trades ORDER BY trade_date DESC,id DESC")?;
+         FROM investment_trades t WHERE NOT EXISTS
+         (SELECT 1 FROM investment_trade_reversals r WHERE r.trade_id=t.id)
+         ORDER BY trade_date DESC,id DESC")?;
     let rows=stmt.query_map([],|r|Ok((
         r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
         r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?,
@@ -335,6 +369,117 @@ fn trade_rows(db:&Connection)->ApiResult<Vec<TradeRow>>{
     }
     Ok(result)
 }
+
+#[derive(Serialize)]
+pub struct AuditEntry {
+    id:i64,
+    event_type:String,
+    target_id:i64,
+    recorded_at:String,
+    reason:String,
+}
+fn audit_rows(db:&Connection)->ApiResult<Vec<AuditEntry>> {
+    let mut stmt=db.prepare(
+        "SELECT id,event_type,target_id,recorded_at,reason
+         FROM investment_audit_events ORDER BY id DESC")?;
+    let rows=stmt.query_map([],|r|Ok(AuditEntry{
+        id:r.get(0)?,event_type:r.get(1)?,target_id:r.get(2)?,
+        recorded_at:r.get(3)?,reason:r.get(4)?,
+    }))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+#[derive(Deserialize)]
+pub struct ReverseInput {reason:String}
+fn valid_reverse_reason(raw:&str)->ApiResult<String>{
+    let reason=raw.trim();
+    if reason.chars().count()<8 || reason.chars().count()>240 ||
+       reason.chars().any(char::is_control) {
+        return Err(invalid("Correction reason must have 8–240 readable characters"))
+    }
+    Ok(reason.into())
+}
+/// Correct only the most recent posted trade. Original trade/allocation rows
+/// remain immutable. The visible active ledger is recomputed from non-reversed rows.
+fn reverse_last_trade(db:&mut Connection,id:i64,reason:&str)->ApiResult<()>{
+    personal_account(db)?;
+    let reason=valid_reverse_reason(reason)?;
+    let latest:Option<i64>=db.query_row(
+        "SELECT t.id FROM investment_trades t
+         WHERE NOT EXISTS(SELECT 1 FROM investment_trade_reversals r WHERE r.trade_id=t.id)
+         ORDER BY t.trade_date DESC,t.id DESC LIMIT 1",
+        [],|r|r.get(0)).optional()?;
+    if latest!=Some(id){
+        return Err(ApiError(StatusCode::CONFLICT,
+            "Only the latest active trade can be reversed. Reverse later trades first.".into()))
+    }
+    let original=trade_rows(db)?.into_iter().find(|trade|trade.id==id)
+        .ok_or_else(||invalid("Trade not found"))?;
+    let snapshot=serde_json::to_string(&original)
+        .map_err(|_|invalid("Could not snapshot trade before correction"))?;
+    let tx=db.transaction()?;
+    let at=Utc::now().to_rfc3339();
+    tx.execute(
+        "INSERT INTO investment_trade_reversals(trade_id,reason,reversed_at) VALUES(?1,?2,?3)",
+        params![id,reason,at])?;
+    tx.execute(
+        "INSERT INTO investment_audit_events(event_type,target_id,recorded_at,reason,original_snapshot)
+         VALUES('reverse_trade',?1,?2,?3,?4)",
+        params![id,at,reason,snapshot])?;
+    let recalculated=accounting(&tx)?;
+    if recalculated.cash.values().any(|v|*v<0){
+        return Err(ApiError(StatusCode::CONFLICT,
+            "Reversing this trade would leave negative investor cash. Correct later cash events first.".into()))
+    }
+    tx.commit()?;
+    Ok(())
+}
+pub async fn reverse_trade(State(s):State<AppState>,Path(id):Path<i64>,
+    Json(input):Json<ReverseInput>)->ApiResult<Json<Value>>{
+    let mut db=lock(&s)?;
+    reverse_last_trade(&mut db,id,&input.reason)?;
+    Ok(Json(json!({"ok":true,"reversed_trade_id":id,
+        "message":"Original trade preserved in the audit history; re-enter the corrected trade."})))
+}
+fn reverse_last_cash(db:&mut Connection,id:i64,reason:&str)->ApiResult<()>{
+    personal_account(db)?;
+    let reason=valid_reverse_reason(reason)?;
+    let latest:Option<i64>=db.query_row(
+        "SELECT c.id FROM investment_cash_events c
+         WHERE NOT EXISTS(SELECT 1 FROM investment_cash_reversals r WHERE r.cash_event_id=c.id)
+         ORDER BY c.id DESC LIMIT 1",
+        [],|r|r.get(0)).optional()?;
+    if latest!=Some(id){
+        return Err(ApiError(StatusCode::CONFLICT,
+            "Only the latest active cash movement can be reversed. Reverse later cash records first.".into()))
+    }
+    let original=cash_rows(db)?.into_iter().find(|event|event.id==id)
+        .ok_or_else(||invalid("Cash movement not found"))?;
+    let snapshot=serde_json::to_string(&original)
+        .map_err(|_|invalid("Could not snapshot cash movement before correction"))?;
+    let tx=db.transaction()?;
+    let at=Utc::now().to_rfc3339();
+    tx.execute(
+        "INSERT INTO investment_cash_reversals(cash_event_id,reason,reversed_at)
+         VALUES(?1,?2,?3)",params![id,reason,at])?;
+    tx.execute(
+        "INSERT INTO investment_audit_events(event_type,target_id,recorded_at,reason,original_snapshot)
+         VALUES('reverse_cash',?1,?2,?3,?4)",
+        params![id,at,reason,snapshot])?;
+    let recalculated=accounting(&tx)?;
+    if recalculated.cash.values().any(|v|*v<0){
+        return Err(ApiError(StatusCode::CONFLICT,
+            "Reversing this cash movement would leave insufficient participant virtual cash.".into()))
+    }
+    tx.commit()?;
+    Ok(())
+}
+pub async fn reverse_cash(State(s):State<AppState>,Path(id):Path<i64>,
+    Json(input):Json<ReverseInput>)->ApiResult<Json<Value>>{
+    let mut db=lock(&s)?;
+    reverse_last_cash(&mut db,id,&input.reason)?;
+    Ok(Json(json!({"ok":true,"reversed_cash_event_id":id,
+        "message":"Original cash movement preserved in audit; enter a corrected record."})))
+}
 pub async fn get_ledger(State(s):State<AppState>)->ApiResult<Json<Value>>{
     let db=lock(&s)?;
     personal_account(&db)?;
@@ -342,6 +487,7 @@ pub async fn get_ledger(State(s):State<AppState>)->ApiResult<Json<Value>>{
         "overview":overview(&db)?,
         "cash_events":cash_rows(&db)?,
         "trades":trade_rows(&db)?,
+        "audit_events":audit_rows(&db)?,
     })))
 }
 #[derive(Deserialize)]
@@ -381,6 +527,11 @@ fn record_cash(db:&mut Connection,input:&CashInput)->ApiResult<i64>{
     if let Some(id)=db.query_row(
         "SELECT id FROM investment_cash_events WHERE request_id=?1",
         [&input.request_id],|r|r.get::<_,i64>(0)).optional()?{
+        let reversed:Option<i64>=db.query_row(
+            "SELECT cash_event_id FROM investment_cash_reversals WHERE cash_event_id=?1",
+            [id],|r|r.get(0)).optional()?;
+        if reversed.is_some(){return Err(ApiError(StatusCode::CONFLICT,
+            "This request ID belongs to a reversed cash movement. Submit a new corrected record.".into()))}
         return Ok(id)
     }
     let state=accounting(db)?;
@@ -391,7 +542,9 @@ fn record_cash(db:&mut Connection,input:&CashInput)->ApiResult<i64>{
         // Backdating a cash withdrawal could silently invalidate historical
         // purchase funding. The current report is not an event-time bank ledger.
         let latest:Option<String>=db.query_row(
-            "SELECT MAX(trade_date) FROM investment_trades",[],|r|r.get(0))?;
+            "SELECT MAX(trade_date) FROM investment_trades t
+             WHERE NOT EXISTS(SELECT 1 FROM investment_trade_reversals r WHERE r.trade_id=t.id)",
+             [],|r|r.get(0))?;
         if latest.as_deref().is_some_and(|v|v>date.as_str()){
             return Err(invalid("Withdrawal date predates recorded trades. Use a later date."))
         }
@@ -457,18 +610,28 @@ fn record_trade(db:&mut Connection,input:&TradeInput)->ApiResult<i64>{
     if let Some(id)=db.query_row(
         "SELECT id FROM investment_trades WHERE request_id=?1",[&input.request_id],
         |r|r.get::<_,i64>(0)).optional()?{
+        let reversed:Option<i64>=db.query_row(
+            "SELECT trade_id FROM investment_trade_reversals WHERE trade_id=?1",
+            [id],|r|r.get(0)).optional()?;
+        if reversed.is_some(){return Err(ApiError(StatusCode::CONFLICT,
+            "This request ID belongs to a reversed trade. Submit a new corrected record.".into()))}
         return Ok(id)
     }
     let latest:Option<String>=db.query_row(
-        "SELECT MAX(trade_date) FROM investment_trades",[],|r|r.get(0))?;
+        "SELECT MAX(trade_date) FROM investment_trades t
+             WHERE NOT EXISTS(SELECT 1 FROM investment_trade_reversals r WHERE r.trade_id=t.id)",
+             [],|r|r.get(0))?;
     if latest.as_deref().is_some_and(|v|v>date.as_str()){
         return Err(invalid("Trade date precedes the latest recorded trade. Record trades chronologically."))
     }
     let state=accounting(db)?;
     let future_contributions={
         let mut stmt=db.prepare(
-            "SELECT participant_id,COALESCE(SUM(CASE WHEN direction='contribution' THEN amount ELSE -amount END),0) \
-             FROM investment_cash_events WHERE event_date>?1 GROUP BY participant_id")?;
+            "SELECT c.participant_id,COALESCE(SUM(CASE WHEN direction='contribution' THEN amount ELSE -amount END),0) \
+             FROM investment_cash_events c
+             WHERE event_date>?1 AND NOT EXISTS
+             (SELECT 1 FROM investment_cash_reversals r WHERE r.cash_event_id=c.id)
+             GROUP BY c.participant_id")?;
         let rows=stmt.query_map([&date],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)))?;
         rows.collect::<rusqlite::Result<BTreeMap<_,_>>>()?
     };
@@ -551,13 +714,52 @@ fn record_quote(db:&Connection,input:&QuoteInput)->ApiResult<()>{
         "SELECT ticker FROM investment_assets WHERE ticker=?1",[&ticker],
         |r|r.get(0)).optional()?;
     if present.is_none(){return Err(invalid("Record a trade for this IDX ticker first"))}
-    db.execute("INSERT INTO investment_quotes(ticker,price_per_share,price_as_of,source,recorded_at) \
+    let previous:Option<String>=db.query_row(
+        "SELECT price_as_of FROM investment_quotes WHERE ticker=?1",
+        [&ticker],|r|r.get(0)).optional()?;
+    if previous.as_deref().is_some_and(|value|value>date.as_str()){
+        return Err(invalid("Price date cannot be older than the last saved quote date"))
+    }
+    let tx=db.unchecked_transaction()?;
+    let at=Utc::now().to_rfc3339();
+    tx.execute("INSERT INTO investment_quotes(ticker,price_per_share,price_as_of,source,recorded_at) \
                 VALUES(?1,?2,?3,'manual',?4) \
                 ON CONFLICT(ticker) DO UPDATE SET \
                   price_per_share=excluded.price_per_share,price_as_of=excluded.price_as_of, \
                   source='manual',recorded_at=excluded.recorded_at",
-        params![ticker,input.price,date,Utc::now().to_rfc3339()])?;
+        params![ticker,input.price,date,at])?;
+    tx.execute("INSERT INTO investment_quote_history(ticker,price_per_share,price_as_of,source,recorded_at)
+                VALUES(?1,?2,?3,'manual',?4)",params![ticker,input.price,date,at])?;
+    tx.commit()?;
     Ok(())
+}
+/// Market feed capabilities are explicit to avoid misleading real-time labels.
+pub async fn market_data_status(State(s):State<AppState>)->ApiResult<Json<Value>>{
+    let db=lock(&s)?;
+    personal_account(&db)?;
+    let holding_symbols=overview(&db)?.holdings.into_iter()
+        .map(|h|h.ticker).collect::<BTreeSet<_>>();
+    let mut symbols=Vec::new();
+    for ticker in holding_symbols {
+        let quote:Option<(String,String,String)>=db.query_row(
+            "SELECT price_as_of,source,recorded_at FROM investment_quotes WHERE ticker=?1",
+            [&ticker],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        symbols.push(json!({
+            "ticker":ticker,
+            "quote_as_of":quote.as_ref().map(|(date,_,_)|date.clone()),
+            "source":quote.as_ref().map(|(_,source,_)|source.clone()),
+            "recorded_at":quote.as_ref().map(|(_,_,recorded)|recorded.clone()),
+            "real_time":false,
+        }));
+    }
+    Ok(Json(json!({
+        "provider":"manual",
+        "connection_status":"not_connected",
+        "live_quotes_enabled":false,
+        "refresh_mode":"manual_input_only",
+        "symbols":symbols,
+        "disclaimer":"No licensed IDX data API is configured. All stock prices are manually supplied and may be stale.",
+    })))
 }
 pub async fn create_quote(State(s):State<AppState>,Json(input):Json<QuoteInput>)
     ->ApiResult<Json<Value>>{
@@ -667,6 +869,88 @@ mod tests{
         assert_eq!(cash_rows(&db).unwrap().len(),3);
     }
     #[test]
+    fn reversal_preserves_trade_audit_and_replays_corrected_portfolio(){
+        let(mut db,a,b)=fixture();funds(&mut db,a,b);
+        let buy=trade(&mut db,a,b,"buy","original-buy-00001",6,4,5000,10000,"2026-11-02").unwrap();
+        let sell=trade(&mut db,a,b,"sell","original-sell-0001",2,2,6000,4000,"2026-11-04").unwrap();
+        assert!(reverse_last_trade(&mut db,buy,"Correct price and allocation").is_err());
+        reverse_last_trade(&mut db,sell,"Correct sell quantity").unwrap();
+        let after_sell=overview(&db).unwrap();
+        assert_eq!(after_sell.trade_count,1);
+        assert_eq!(after_sell.cash_total,2_990_000);
+        assert_eq!(after_sell.realized_pnl,0);
+        assert_eq!(after_sell.holdings.iter().map(|h|h.lots).sum::<i64>(),10);
+        assert!(reverse_last_trade(&mut db,sell,"Try duplicate reversal").is_err());
+        reverse_last_trade(&mut db,buy,"Correct original buy price").unwrap();
+        let empty=overview(&db).unwrap();
+        assert_eq!(empty.trade_count,0);
+        assert_eq!(empty.cash_total,8_000_000);
+        assert!(empty.holdings.is_empty());
+        let actual_count:i64=db.query_row("SELECT COUNT(*) FROM investment_trades",[],|r|r.get(0)).unwrap();
+        assert_eq!(actual_count,2); // immutable original rows retained
+        assert_eq!(audit_rows(&db).unwrap().len(),2);
+        let original_request=TradeInput{
+          request_id:"original-buy-00001".into(),side:"buy".into(),ticker:"BBCA".into(),
+          date:"2026-11-02".into(),price:5000,lots:10,fee:10000,note:String::new(),
+          allocations:vec![AllocationInput{participant_id:a,lots:6},
+                           AllocationInput{participant_id:b,lots:4}],
+        };
+        assert!(record_trade(&mut db,&original_request).is_err());
+        trade(&mut db,a,b,"buy","corrected-buy-0001",6,4,5100,10000,"2026-11-02").unwrap();
+        assert_eq!(overview(&db).unwrap().cost_basis_total,5_110_000);
+    }
+    #[test]
+    fn manual_quote_history_is_append_only_and_rejects_out_of_order_prices(){
+        let(mut db,a,b)=fixture();funds(&mut db,a,b);
+        trade(&mut db,a,b,"buy","quote-history-buy1",6,4,5_000,0,"2026-11-02").unwrap();
+        record_quote(&db,&QuoteInput{ticker:"BBCA".into(),price:5_300,as_of:"2026-11-03".into()}).unwrap();
+        record_quote(&db,&QuoteInput{ticker:"BBCA".into(),price:5_500,as_of:"2026-11-04".into()}).unwrap();
+        assert!(record_quote(&db,&QuoteInput{ticker:"BBCA".into(),price:5_200,
+            as_of:"2026-11-02".into()}).is_err());
+        let historical:i64=db.query_row("SELECT COUNT(*) FROM investment_quote_history",[],
+            |r|r.get(0)).unwrap();
+        assert_eq!(historical,2);
+        assert_eq!(overview(&db).unwrap().market_value,Some(5_500_000));
+        let market_status:Option<(String,i64)>=db.query_row(
+          "SELECT price_as_of,price_per_share FROM investment_quotes WHERE ticker='BBCA'",
+          [],|r|Ok((r.get(0)?,r.get(1)?))).optional().unwrap();
+        assert_eq!(market_status,Some(("2026-11-04".into(),5_500)));
+    }
+    #[test]
+    fn correction_export_contains_audit_sheet_after_reversal(){
+        let(mut db,a,b)=fixture();funds(&mut db,a,b);
+        let buy=trade(&mut db,a,b,"buy","audit-export-buy1",6,4,5_000,0,"2026-11-02").unwrap();
+        reverse_last_trade(&mut db,buy,"Correct transaction details").unwrap();
+        let audit=audit_rows(&db).unwrap();
+        assert_eq!(audit.len(),1);
+        assert_eq!(audit[0].target_id,buy);
+        assert!(db.query_row(
+          "SELECT original_snapshot FROM investment_audit_events WHERE id=?1",
+          [audit[0].id],|r|r.get::<_,String>(0)).unwrap().contains("Investor A"));
+        let bytes=report_bytes(&db).unwrap();
+        assert!(bytes.starts_with(b"PK\x03\x04"));
+        std::fs::write("/tmp/pennyglide_investment_corrected_report.xlsx",&bytes).unwrap();
+    }
+    #[test]
+    fn correction_rejects_insufficient_cash_and_remains_atomic(){
+        let(mut db,a,b)=fixture();funds(&mut db,a,b);
+        trade(&mut db,a,b,"buy","withdraw-test-buy",6,4,5000,0,"2026-11-02").unwrap();
+        let last_fund:i64=db.query_row("SELECT MAX(id) FROM investment_cash_events",[],|r|r.get(0)).unwrap();
+        assert!(reverse_last_cash(&mut db,last_fund,"Wrong investor funding").is_err());
+        assert!(audit_rows(&db).unwrap().is_empty());
+        assert_eq!(overview(&db).unwrap().cash_total,3_000_000);
+        let last_trade:i64=db.query_row("SELECT MAX(id) FROM investment_trades",[],|r|r.get(0)).unwrap();
+        reverse_last_trade(&mut db,last_trade,"Cancel incorrect trade").unwrap();
+        reverse_last_cash(&mut db,last_fund,"Correct second investor funding").unwrap();
+        assert_eq!(overview(&db).unwrap().cash_total,5_000_000);
+        assert_eq!(cash_rows(&db).unwrap().len(),1);
+        let reused=CashInput{request_id:"fund-00000002".into(),participant_id:b,
+            direction:"contribution".into(),amount:3_000_000,
+            date:"2026-11-01".into(),note:String::new()};
+        assert!(record_cash(&mut db,&reused).is_err());
+        assert_eq!(audit_rows(&db).unwrap().len(),2);
+    }
+    #[test]
     fn full_sale_removes_basis_and_preserves_realized_pnl(){
         let(mut db,a,b)=fixture();funds(&mut db,a,b);
         trade(&mut db,a,b,"buy","buy-before-sale1",6,4,5_000,0,"2026-11-02").unwrap();
@@ -761,6 +1045,7 @@ fn report_bytes(db:&Connection)->ApiResult<Vec<u8>>{
     let overview=overview(db)?;
     let trades=trade_rows(db)?;
     let cash_events=cash_rows(db)?;
+    let audit=audit_rows(db)?;
     let now=Utc::now().format("%d %b %Y · %H:%M UTC").to_string();
     let account:Option<String>=db.query_row(
         "SELECT broker_code FROM investment_accounts WHERE id=1",[],|r|r.get(0)).optional()?;
@@ -982,6 +1267,28 @@ fn report_bytes(db:&Connection)->ApiResult<Vec<u8>>{
         ws.set_freeze_panes(6,2)?;
     }
     {
+        let ws=wb.add_worksheet();ws.set_name("Audit Koreksi")?;
+        excel_title(ws,"JEJAK AUDIT KOREKSI TRANSAKSI",&subtitle,5)?;
+        for (col,width) in [12.,27.,23.,20.,58.,19.].iter().enumerate(){
+            ws.set_column_width(col as u16,*width)?;
+        }
+        excel_headers(ws,5,&["ID Audit","Waktu direkam (UTC)","Jenis koreksi",
+            "ID transaksi asal","Alasan operator","Status"])?;
+        for(i,event) in audit.iter().enumerate(){
+            let row=6+i as u32;
+            excel_integer(ws,row,0,event.id)?;
+            excel_text(ws,row,1,&event.recorded_at)?;
+            excel_text(ws,row,2,if event.event_type=="reverse_trade"{
+                "Pembatalan transaksi saham"
+            }else{"Pembatalan mutasi modal"})?;
+            excel_integer(ws,row,3,event.target_id)?;
+            excel_text(ws,row,4,&event.reason)?;
+            excel_text(ws,row,5,"DIBATALKAN")?;
+        }
+        if !audit.is_empty(){ws.autofilter(5,0,5+audit.len() as u32,5)?;}
+        ws.set_freeze_panes(6,2)?;
+    }
+    {
         let ws=wb.add_worksheet();ws.set_name("Catatan Laporan")?;
         excel_title(ws,"CATATAN DAN BATASAN LAPORAN",&subtitle,6)?;
         ws.set_column_width(0,4)?;
@@ -995,6 +1302,7 @@ fn report_bytes(db:&Connection)->ApiResult<Vec<u8>>{
             ("06 · Rekonsiliasi","Perlu pencocokan periodik ke laporan transaksi, posisi dan kas yang diterbitkan broker. Tidak ada koneksi langsung atau rekonsiliasi otomatis dalam versi ini."),
             ("07 · Sumber dan mata uang","Mata uang IDR. 1 lot saham IDX diasumsikan setara 100 lembar; tidak mendukung corporate action dan dividen pada tahap ini."),
             ("08 · Klasifikasi laporan","Ini laporan manajemen internal, bukan laporan keuangan audited, bukan SAK umum, bukan konfirmasi kustodian, dan tidak boleh digunakan untuk menyatakan nilai investasi pihak lain secara resmi."),
+            ("09 · Koreksi dan audit","Pembatalan transaksi aktif terakhir ditulis pada jurnal audit, transaksi asal tidak dihapus. Catatan audit mencakup alasan koreksi. Masukkan ulang data perbaikan sebagai transaksi baru. Audit aplikasi lokal tidak bersifat anti-tamper atau audit eksternal."),
         ];
         let section=Format::new().set_background_color("#E4EDF4").set_font_color("#19324D").set_bold();
         let body=Format::new().set_text_wrap().set_font_color("#3C4B5F").set_font_size(10);

@@ -1,4 +1,4 @@
-import type { Dashboard, GmailCandidate, GmailStatus, GmailSyncSummary, Goal, MoneyState, Report, Simulation, Transaction, InvestmentBrokerAccount, InvestmentBrokerCatalogue, InvestmentLedger } from './types';
+import type { Dashboard, GmailCandidate, GmailStatus, GmailSyncSummary, Goal, MoneyState, Report, Simulation, Transaction, InvestmentBrokerAccount, InvestmentBrokerCatalogue, InvestmentLedger, InvestmentMarketDataStatus } from './types';
 
 export async function request<T>(endpoint: string, init?: RequestInit): Promise<T> {
   let response: Response;
@@ -18,6 +18,8 @@ export async function request<T>(endpoint: string, init?: RequestInit): Promise<
 export const api = {
   dashboard: () => request<Dashboard>('/dashboard'),
   investmentLedger: () => request<InvestmentLedger>('/investments/ledger'),
+  investmentMarketDataStatus: () =>
+    request<InvestmentMarketDataStatus>('/investments/market-data/status'),
   investmentParticipant: (name:string) => request<{id:number;ok:boolean}>(
     '/investments/participants',{method:'POST',body:JSON.stringify({name})}),
   investmentCash: (payload:{request_id:string;participant_id:number;direction:'contribution'|'withdrawal';amount:number;date:string;note:string}) =>
@@ -26,6 +28,12 @@ export const api = {
     request<{id:number;ok:boolean}>('/investments/trades',{method:'POST',body:JSON.stringify(payload)}),
   investmentQuote: (payload:{ticker:string;price:number;as_of:string}) =>
     request<{ok:boolean}>('/investments/quotes',{method:'POST',body:JSON.stringify(payload)}),
+  reverseInvestmentTrade: (id:number,reason:string) =>
+    request<{ok:boolean}>('/investments/trades/'+id+'/reverse',{
+      method:'POST',body:JSON.stringify({reason})}),
+  reverseInvestmentCash: (id:number,reason:string) =>
+    request<{ok:boolean}>('/investments/cash/'+id+'/reverse',{
+      method:'POST',body:JSON.stringify({reason})}),
   investmentBrokers: () => request<InvestmentBrokerCatalogue>('/investments/brokers'),
   investmentAccount: () => request<InvestmentBrokerAccount>('/investments/account'),
   selectInvestmentBroker: (broker_code: string) => request<InvestmentBrokerAccount>(
