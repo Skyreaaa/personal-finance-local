@@ -14,6 +14,7 @@ cap = json.loads((root / "src-tauri/capabilities/main-only.json").read_text())
 manifest = tomllib.loads((root / "src-tauri/Cargo.toml").read_text())
 native = (root / "src-tauri/src/main.rs").read_text()
 store = (root / "src-tauri/src/store.rs").read_text()
+adapter = (root / "src-tauri/src/finance_adapter.rs").read_text()
 html = (root / "ui/index.html").read_text()
 
 assert config["bundle"]["active"] is False
@@ -31,6 +32,31 @@ assert "SQLITE_OPEN_READ_ONLY" in store
 assert "create_new(true)" in store
 assert 'if window.label() != "main"' in native
 assert "get_demo_snapshot" in native
+for command in ("get_finance_overview_preview", "get_finance_transactions_preview"):
+    assert command in native
+# Each command must reject invocation from windows other than the main window.
+assert native.count('window.label() != "main"') == 3
+assert 'mod finance_adapter;' in native
+assert 'data_mode: "synthetic"' in adapter
+assert 'balance_mode: "opening"' in adapter
+assert 'SQLITE_OPEN_READ_ONLY' in adapter
+assert 'store::verify_synthetic_fixture(db_path)?;' in adapter
+assert 'ORDER BY id DESC LIMIT 10' in adapter
+assert "std::fs::write" not in adapter and "INSERT INTO" not in adapter
+# Verify the adapter projects recognized existing MoneyState/Totals fields,
+# rather than inventing an incompatible response schema.
+real_main = (root.parent.parent / "backend-rust/src/main.rs")
+real_types = (root.parent.parent / "frontend/src/types.ts")
+assert real_main.is_file(), "Canonical Rust source must be available during source contract audit"
+assert real_types.is_file(), "Canonical React DTO source must be available during source contract audit"
+if True:
+    canonical = real_main.read_text()
+    frontend = real_types.read_text()
+    for field in ("bank_balance", "estimated_balance", "net_change",
+                  "balance_mode", "anchor_date", "reserved", "available",
+                  "unfunded", "last_verified"):
+        assert field in canonical and field in frontend and field in adapter
+
 
 sql = re.search(r'"BEGIN IMMEDIATE;(.*?)COMMIT;"', store, flags=re.S)
 assert sql, "Synthetic SQLite initializer SQL missing"
@@ -50,4 +76,16 @@ income, expenses, count = db.execute(
 ).fetchone()
 assert (opening, income, expenses, count) == (1_000_000, 500_000, 125_000, 3)
 assert opening + income - expenses == 1_375_000
-print("Synthetic SQL and static Tauri config contract passed (native build not exercised)")
+# Replay the exact adapter SELECT over the fixture; no synthetic-only data
+# needs to be assumed from fabricated frontend results.
+query = re.search(
+    r'"SELECT id, kind, amount_idr FROM poc_transactions(.*?)"', adapter, flags=re.S
+)
+assert query, "Read-only transaction query missing"
+preview_rows = db.execute(
+    "SELECT id, kind, amount_idr FROM poc_transactions" + query.group(1)
+).fetchall()
+assert preview_rows == [(3, "expense", 25000), (2, "expense", 100000),
+                        (1, "income", 500000)]
+assert all(row[2] > 0 for row in preview_rows)
+print("Synthetic SQLite, canonical finance DTO and Tauri IPC boundary contract passed (native build not exercised)")

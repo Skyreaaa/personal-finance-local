@@ -88,3 +88,28 @@ That does not mean the full desktop product has been secured.
 
 No app was published, no Windows installer was produced, no account
 credentials were requested and no personal financial records accessed.
+
+
+## Stage 2 next increment — finance read-only adapter
+
+The isolated PoC now also defines two additional native IPC commands
+for **synthetic-only** finance overview and up to 10 transactions:
+get_finance_overview_preview and get_finance_transactions_preview.
+Their response fields deliberately mirror a subset of the existing
+Pennyglide MoneyState/Totals/Transaction types. They never accept a
+user-provided database path or arbitrary SQL.
+
+The production money_state logic has materially different opening
+and current-balance anchor rules, so it has **not** been copied.
+A future extraction into one shared finance-core service is proposed
+but not implemented or approved yet. No production finance screen,
+API, database migration, Gmail, Investments or account code changed.
+
+See [Finance IPC Adapter Contract](STAGE_2_FINANCE_IPC_ADAPTER.md)
+and [Owner Manual Validation Checklist](STAGE_2_OWNER_VALIDATION_CHECKLIST.md).
+The latter explicitly marks Windows, Gmail OAuth, native WebView,
+backup/restore and release/security validation as PENDING.
+
+Node-based UI simulator: 9/9 mock/synthetic behavior cases passed.
+Python sqlite3/static contract checks passed on the canonical source
+types. Native Rust compilation and Windows IPC remain unverified.

@@ -34,6 +34,30 @@
         No network API, Gmail, broker, or real database connection is used.
       </p>
     </section>
+    <section class="snapshot finance-contract" aria-labelledby="finance-contract-title">
+      <div class="section-head">
+        <div>
+          <p class="overline">STAGE 2 · IPC ADAPTER CONTRACT</p>
+          <h2 id="finance-contract-title">Finance read preview</h2>
+        </div>
+        <span class="status" id="finance-status">Not loaded</span>
+      </div>
+      <p class="intro">A separate read-only adapter exposes familiar Pennyglide
+        balance and totals field names. The source remains synthetic, not
+        the real personal ledger or the production balance engine.</p>
+      <dl class="details">
+        <div><dt>Opening balance</dt><dd id="finance-opening">—</dd></div>
+        <div><dt>Estimated balance</dt><dd id="finance-estimated">—</dd></div>
+        <div><dt>Net change</dt><dd id="finance-net">—</dd></div>
+        <div><dt>Mode</dt><dd id="finance-mode">—</dd></div>
+      </dl>
+      <p class="overline">RECENT SYNTHETIC TRANSACTIONS (MAX 10)</p>
+      <p class="preview-transactions" id="finance-transactions">Not loaded</p>
+      <button id="finance-read-button" type="button">Read finance IPC adapter</button>
+      <p class="feedback" id="finance-feedback" role="status" aria-live="polite">
+        No real database, writing, local HTTP or Gmail connection.
+      </p>
+    </section>
     <p class="footer">Isolated PoC only · No production release · No user data</p>
   </main>
 </body>

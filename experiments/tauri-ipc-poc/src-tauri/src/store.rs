@@ -22,7 +22,7 @@ pub struct DemoSnapshot {
     pub transaction_count: i64,
 }
 
-fn verify_marker(path: &Path) -> Result<(), Box<dyn Error>> {
+pub(crate) fn verify_synthetic_fixture(path: &Path) -> Result<(), Box<dyn Error>> {
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let marker: String = connection.query_row(
         "SELECT value FROM poc_metadata WHERE key = 'fixture_kind'",
@@ -41,7 +41,7 @@ pub fn prepare_synthetic_db(app_local_data_dir: &Path) -> Result<PathBuf, Box<dy
     fs::create_dir_all(app_local_data_dir)?;
     let path = app_local_data_dir.join(DB_FILENAME);
     if path.exists() {
-        verify_marker(&path)?;
+        verify_synthetic_fixture(&path)?;
         return Ok(path);
     }
 
@@ -77,7 +77,7 @@ pub fn prepare_synthetic_db(app_local_data_dir: &Path) -> Result<PathBuf, Box<dy
                  (3, 'expense', 25000);
              COMMIT;",
         )?;
-        verify_marker(&path)?;
+        verify_synthetic_fixture(&path)?;
         Ok(())
     })();
 
@@ -89,7 +89,7 @@ pub fn prepare_synthetic_db(app_local_data_dir: &Path) -> Result<PathBuf, Box<dy
 }
 
 pub fn read_snapshot(path: &Path) -> Result<DemoSnapshot, Box<dyn Error>> {
-    verify_marker(path)?;
+    verify_synthetic_fixture(path)?;
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let opening: i64 = db.query_row(
         "SELECT CAST(value AS INTEGER) FROM poc_metadata

@@ -91,3 +91,32 @@ Official references:
 - https://v2.tauri.app/security/capabilities/
 - https://v2.tauri.app/security/csp/
 - https://v2.tauri.app/start/prerequisites/
+
+
+## Stage 2 synthetic finance read adapter
+
+Two additional restricted read-only native commands expose a limited
+finance contract from the **same synthetic fixture**:
+
+- get_finance_overview_preview: MoneyState-like fields and totals.
+- get_finance_transactions_preview: at most ten synthetic
+  transaction projections (id, kind, amount).
+
+Select **Read finance IPC adapter** in the experiment window.
+Expected synthetic opening balance Rp1,000,000, net change +Rp375,000,
+and estimated balance Rp1,375,000. This is NOT a real-life ledger
+balance calculation. Current balance anchoring and the full finance
+engine remain exclusively in the original Rust backend.
+
+Repeatable static tests:
+
+    node --check ui/main.js
+    node tests/ui.test.mjs
+    python3 tests/contract.test.py
+
+The Node suite now covers nine UI behavior cases including invalid
+responses and an intentionally oversized list. These tests do
+not compile or launch the native Tauri shell.
+
+See docs/STAGE_2_FINANCE_IPC_ADAPTER.md and
+docs/STAGE_2_OWNER_VALIDATION_CHECKLIST.md in the repository.

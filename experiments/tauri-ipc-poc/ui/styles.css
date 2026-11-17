@@ -41,3 +41,8 @@ button:disabled { opacity: .55; cursor: progress; }
   button { background: #55788f; }
   button:hover:not(:disabled) { background: #6589a0; }
 }
+
+.finance-contract{margin-top:18px}
+.finance-contract .intro{margin:12px 0 16px;font-size:12px}
+.finance-contract .overline{margin-bottom:10px}
+.preview-transactions{color:inherit;font-size:12px;line-height:1.8;word-break:break-word}
