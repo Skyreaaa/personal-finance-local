@@ -7,7 +7,7 @@ import {
   ShieldCheck, Sun, Target, X,
 } from 'lucide-react';
 import { api } from './api';
-import type { Dashboard, Drawer, Goal, Page, Report, Scenario, Simulation, Transaction } from './types';
+import type { Dashboard, Drawer, GmailCandidate, GmailStatus, Goal, Page, Report, Scenario, Simulation, Transaction } from './types';
 
 const currency = (n: number) => `Rp ${new Intl.NumberFormat('id-ID', { maximumFractionDigits: 0 }).format(n)}`;
 const compact = (n: number) => n >= 1_000_000 ? `Rp ${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}m` : currency(n);
@@ -31,7 +31,7 @@ const mobileIcons: Record<Page, string> = {
   Simulator: 'mobile-icon-plan', Goals: 'mobile-icon-goals', Reports: 'icon-reports',
 };
 const mobilePages: Page[] = ['Dashboard', 'Transactions', 'Goals', 'Simulator'];
-const dateLabel = 'NOV 2026 · DEMO';
+const dateLabel = new Intl.DateTimeFormat('en-US', { month: 'short', year: 'numeric' }).format(new Date()).toUpperCase();
 type Theme = 'light' | 'dark';
 type TransitionDocument = Document & { startViewTransition?: (callback: () => void) => { ready: Promise<void> } };
 
@@ -116,6 +116,10 @@ export default function App() {
   const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [gmailStatus, setGmailStatus] = useState<GmailStatus | null>(null);
+  const [gmailCandidates, setGmailCandidates] = useState<GmailCandidate[]>([]);
+  const [gmailChoices, setGmailChoices] = useState<Record<number, string>>({});
+  const [gmailBusy, setGmailBusy] = useState(false);
   const [categorySavingId, setCategorySavingId] = useState<number | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
 
@@ -127,6 +131,19 @@ export default function App() {
     finally { setLoading(false); }
   }, []);
   useEffect(() => { void reload(); }, [reload]);
+  const refreshGmail = useCallback(async () => {
+    const [status, candidates] = await Promise.all([api.gmailStatus(), api.gmailCandidates()]);
+    setGmailStatus(status); setGmailCandidates(candidates);
+  }, []);
+  useEffect(() => {
+    if (drawer !== 'sync') return;
+    void refreshGmail().catch(e => setError((e as Error).message));
+  }, [drawer, refreshGmail]);
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get('gmail') !== 'connected') return;
+    history.replaceState(null, '', window.location.pathname);
+    void Promise.all([refreshGmail(), reload()]).catch(e => setError((e as Error).message));
+  }, [reload, refreshGmail]);
   useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem('pennyglide.theme', theme); }, [theme]);
   useEffect(() => {
     if (page !== 'Simulator') return;
@@ -197,6 +214,7 @@ export default function App() {
   const trendMonths = report?.months.slice(-6) ?? [];
   const maxTrend = Math.max(1, ...trendMonths.flatMap(m => [m.income, m.expense]));
   const gmailConnected = Boolean(data && data.sync.enabled && data.sync.mode !== 'demo');
+  const personalMode = data?.data_mode === 'personal';
 
   async function saveCategoryInline(transaction: Transaction, selectedCategory: string) {
     if (categorySavingId !== null) return;
@@ -212,18 +230,66 @@ export default function App() {
     } finally { setCategorySavingId(null); }
   }
 
+
+  async function gmailConnect() {
+    if (gmailBusy) return;
+    setGmailBusy(true); setError('');
+    try {
+      const response = await api.gmailConnect();
+      window.location.assign(response.authorization_url);
+    } catch (e) {setError((e as Error).message);setGmailBusy(false);}
+  }
+  async function gmailSync() {
+    if (gmailBusy) return;
+    setGmailBusy(true);setError('');
+    try {
+      const result = await api.gmailSync();
+      await refreshGmail();
+      setNotice('Gmail: ' + result.pending_added + ' candidates, ' + result.skipped +
+        ' skipped, ' + result.duplicates + ' duplicates' + (result.truncated ? ' (scan limit reached)' : '') + '.');
+      window.setTimeout(()=>setNotice(''),7000);
+    } catch(e){setError((e as Error).message);}
+    finally {setGmailBusy(false);}
+  }
+  async function gmailDecision(id: number, action: 'approve' | 'reject') {
+    if (gmailBusy) return;
+    setGmailBusy(true);setError('');
+    try {
+      if (action==='approve') {
+        const candidate=gmailCandidates.find(item=>item.id===id);
+        const category=gmailChoices[id] || (candidate?.kind==='income' ? 'Income' : '');
+        if (!category){setError('Choose a category before confirming the transaction.');return;}
+        await api.gmailApprove(id,category);
+      } else {await api.gmailReject(id);}
+      await Promise.all([refreshGmail(),reload()]);
+      setNotice(action==='approve' ? 'Confirmed Gmail transaction added to local records.' : 'Candidate ignored.');
+      window.setTimeout(()=>setNotice(''),4300);
+    }catch(e){setError((e as Error).message);}
+    finally{setGmailBusy(false);}
+  }
+  async function gmailDisconnect() {
+    if (gmailBusy || !window.confirm('Remove local Gmail authorization? Confirmed transactions stay in Pennyglide. You can also revoke access from your Google Account.'))return;
+    setGmailBusy(true);setError('');
+    try {
+      await api.gmailDisconnect();
+      await Promise.all([refreshGmail(),reload()]);
+      setNotice('Local Gmail authorization removed.');
+    }catch(e){setError((e as Error).message);}
+    finally{setGmailBusy(false);}
+  }
+
   const themeButton = <button className="icon-button theme-control" onClick={() => void toggleTheme()} aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`} title="Change theme with wave transition">{theme === 'light' ? <Moon size={19} /> : <Sun size={19} />}</button>;
   return <div className="app">
     <aside className="sidebar">
       <div className="brand"><span className="brand-logo"><img src={asset("brand-mark")} alt="" width="42" height="42" /></span><span>pennyglide</span></div>
       <div className="side-label">YOUR WORKSPACE</div>
       <nav aria-label="Desktop navigation">{nav.map(({ page: n }) => <button key={n} className={`side-link ${page === n ? 'active' : ''}`} onClick={() => changePage(n)}><img className="side-pictogram" src={asset(desktopIcons[n])} alt="" width="25" height="25" /><span>{n === 'Simulator' ? 'Purchase simulator' : n === 'Goals' ? 'Savings goals' : n}</span></button>)}</nav>
-      <div className="sidebar-footer"><div className="sidebar-rule" /><strong>LOCAL FIRST</strong><span>Data stored on your device</span><Pill tone="lime">DEMO MODE</Pill></div>
+      <div className="sidebar-footer"><div className="sidebar-rule" /><strong>LOCAL FIRST</strong><span>Data stored on your device</span><Pill tone="lime">{personalMode ? "PERSONAL MODE" : "DEMO MODE"}</Pill></div>
     </aside>
     <div className="app-main">
       <header className={'top-bar ' + (page === 'Transactions' ? 'activity-header' : '')}>
-        <div className="headlines"><div className="eyebrow-mobile">{dateLabel}</div><h1>{page === 'Dashboard' ? <><span className="desktop-only-title">Overview</span><span className="mobile-only-title">Your money.</span></> : page === 'Transactions' ? <><span className="desktop-only-title">Transactions</span><span className="mobile-only-title">Activity</span></> : page === 'Goals' ? 'Savings goals' : page === 'Simulator' ? 'Before you buy' : page}</h1><p>{page === 'Dashboard' ? 'Your money, prioritized.' : page === 'Transactions' ? (gmailConnected ? 'Review imported transactions · check every suggestion' : 'Review demo transactions · Gmail import not connected') : page === 'Simulator' ? 'A better buying decision starts with a plan.' : page === 'Goals' ? 'Make room for the things that matter.' : 'Financial clarity, without a spreadsheet.'}</p></div>
-        <div className="header-actions">{themeButton}<Pill tone="blue">NOV 2026 · DEMO</Pill><button className="header-sync" onClick={() => setDrawer('sync')}><RefreshCw size={15} /> <span>Data status</span></button><div className="mobile-menu"><button className="icon-button" onClick={() => setMenuOpen(!menuOpen)} aria-label="More pages"><Menu size={21} /></button>{menuOpen && <div className="mobile-pop"><button onClick={() => changePage('Reports')}>Reports</button><button onClick={() => setReconcile(true)}>Reconcile balance</button></div>}</div></div>
+        <div className="headlines"><div className="eyebrow-mobile">{dateLabel} · {personalMode ? "PERSONAL" : "DEMO"}</div><h1>{page === 'Dashboard' ? <><span className="desktop-only-title">Overview</span><span className="mobile-only-title">Your money.</span></> : page === 'Transactions' ? <><span className="desktop-only-title">Transactions</span><span className="mobile-only-title">Activity</span></> : page === 'Goals' ? 'Savings goals' : page === 'Simulator' ? 'Before you buy' : page}</h1><p>{page === 'Dashboard' ? 'Your money, prioritized.' : page === 'Transactions' ? (gmailConnected ? 'Review imported transactions · check every suggestion' : 'Review demo transactions · Gmail import not connected') : page === 'Simulator' ? 'A better buying decision starts with a plan.' : page === 'Goals' ? 'Make room for the things that matter.' : 'Financial clarity, without a spreadsheet.'}</p></div>
+        <div className="header-actions">{themeButton}<Pill tone="blue">{dateLabel} · {personalMode ? "PERSONAL" : "DEMO"}</Pill><button className="header-sync" onClick={() => setDrawer('sync')}><RefreshCw size={15} /> <span>Data status</span></button><div className="mobile-menu"><button className="icon-button" onClick={() => setMenuOpen(!menuOpen)} aria-label="More pages"><Menu size={21} /></button>{menuOpen && <div className="mobile-pop"><button onClick={() => changePage('Reports')}>Reports</button><button onClick={() => setReconcile(true)}>Reconcile balance</button></div>}</div></div>
       </header>
       {error && <div role="alert" className="error-banner"><strong>Action needed:</strong> {error}<button onClick={() => setError('')} aria-label="Dismiss error"><X size={18}/></button></div>}
       {notice && <div role="status" className="notice"><Check size={16} />{notice}</div>}
@@ -236,7 +302,7 @@ export default function App() {
                   <div className="kicker">AVAILABLE TO SPEND</div>
                   <div className="hero-number">{currency(available)}</div>
                   <p>Recorded balance − virtual allocations</p>
-                  <span className="hero-status">● &nbsp;{gmailConnected ? 'Imported records · balance unverified' : 'Demo only · no bank link'}</span>
+                  <span className="hero-status">● &nbsp;{personalMode ? 'Personal records · balance manually verified only' : 'Demo only · no bank link'}</span>
                 </div>
                 <div className="hero-breakdown" aria-label="Recorded balance and allocations">
                   <span>LAST RECORDED</span><strong>{currency(data.balance.bank_balance)}</strong>
@@ -247,22 +313,22 @@ export default function App() {
             <button className="card reserved-card texture-stack reveal" style={{ '--order': 1 } as CSSProperties} onClick={() => setDrawer('reserved')}>
               <div className="kicker">RESERVED FOR GOALS</div>
               <div className="kpi-number">{currency(data.balance.reserved)}</div>
-              <p>Virtual reservations · demo</p>
+              <p>Virtual reservations · {personalMode ? 'personal' : 'demo'}</p>
               <Progress value={data.balance.bank_balance > 0 ? data.balance.reserved / data.balance.bank_balance * 100 : 0}/>
             </button>
             <button className="card score-card texture-rings reveal" style={{ '--order': 2 } as CSSProperties} onClick={() => setDrawer('score')}>
               <div className="kicker">FINANCIAL WELLNESS</div>
               <div className="score-line"><strong>{data.score ?? '—'}</strong><small>/100</small></div>
-              <Pill tone="green">{data.score !== null && data.score >= 70 ? 'On track' : 'Demo estimate'}</Pill><p>Demo score · not credit</p>
+              <Pill tone="green">{data.score !== null && data.score >= 70 ? 'On track' : 'Estimate'}</Pill><p>Internal score · not credit</p>
             </button>
             <button className="card sync-card reveal" style={{ '--order': 3 } as CSSProperties} onClick={() => setDrawer('sync')}>
               <div className="kicker">EMAIL IMPORT</div><h3>{gmailConnected ? 'Gmail import enabled' : 'Gmail not linked'}</h3>
               <Pill tone="blue">{gmailConnected ? 'Check import status' : '● No emails accessed'}</Pill>
-              <p>{gmailConnected ? 'Verify imported records' : 'Manual/demo records only'}</p>
+              <p>{gmailConnected ? 'Verify imported records' : 'No Gmail records imported yet'}</p>
             </button>
           </div>
           <div className="mobile-finance-pulse card reveal" style={{ '--order': 1 } as CSSProperties}>
-            <div className="mobile-score-pulse"><span>Financial wellness</span><strong>{data.score ?? '—'}<small> /100 · demo</small></strong></div>
+            <div className="mobile-score-pulse"><span>Financial wellness</span><strong>{data.score ?? '—'}<small> /100 · estimate</small></strong></div>
             <div className="mobile-review-pulse"><span>Review queue</span><strong>{reviewed.length} to review</strong><button className="pill pill-blue" onClick={() => changePage('Transactions')}>Fix categories</button></div>
           </div>
           <div className="mobile-monthly card reveal" style={{ '--order': 2 } as CSSProperties}>
@@ -273,14 +339,14 @@ export default function App() {
           <div className="overview-mid">
             <section className="card reviews-card texture-grain reveal" style={{ '--order': 4 } as CSSProperties}>
               <div className="card-top review-heading">
-                <div><h2>{reviewed.length} transactions need review</h2><p>Demo records · confirm suggestions before applying rules</p></div>
+                <div><h2>{reviewed.length} transactions need review</h2><p>Recorded items · confirm suggestions before applying rules</p></div>
                 <button className="review-now" onClick={() => changePage('Transactions')}>Review now <ArrowRight size={15}/></button>
               </div>
               <div className="transaction-preview">
                 {reviewed.slice(0, 3).map(t => <div key={t.id} className="preview-row">
                   <button className="preview-merchant" onClick={() => openReview(t)} aria-label={'Review transaction by ' + t.merchant}>
                     <span className="avatar">{t.merchant.charAt(0)}</span>
-                    <span className="preview-meta"><strong>{t.merchant}</strong><small>{t.method} · {t.date} · demo</small></span>
+                    <span className="preview-meta"><strong>{t.merchant}</strong><small>{t.method} · {t.date} · {personalMode ? 'personal' : 'demo'}</small></span>
                   </button>
                   <b>−{currency(t.amount)}</b>
                   <CategorySelector transaction={t} disabled={categorySavingId !== null} onSelect={selected => void saveCategoryInline(t, selected)} />
@@ -298,8 +364,8 @@ export default function App() {
             </section>
           </div>
           <button className="mobile-recent-demo card texture-grain reveal" style={{ '--order': 5 } as CSSProperties} onClick={() => changePage('Transactions')}>
-            <span><strong>Recent demo activity</strong><small>{tx[0] ? tx[0].merchant + ' · ' + tx[0].method + ' · ' + currency(tx[0].amount) : 'No transactions recorded'}</small></span>
-            <Pill tone="peach">DEMO</Pill>
+            <span><strong>{personalMode ? 'Recent activity' : 'Recent demo activity'}</strong><small>{tx[0] ? tx[0].merchant + ' · ' + tx[0].method + ' · ' + currency(tx[0].amount) : 'No transactions recorded'}</small></span>
+            <Pill tone="peach">{personalMode ? "PERSONAL" : "DEMO"}</Pill>
           </button>
           <div className="overview-bottom">
             <button className="card chart-card texture-grid reveal" style={{ '--order': 7 } as CSSProperties} onClick={() => setDrawer('cashflow')}>
@@ -342,7 +408,7 @@ export default function App() {
             </section>
             <div className="transaction-sidebar">
               <section className="card method-summary texture-rings reveal" style={{ '--order': 1 } as CSSProperties}>
-                <h2>Demo payment methods</h2>
+                <h2>{personalMode ? 'Payment methods' : 'Demo payment methods'}</h2>
                 {paymentMethods.slice(0, 3).map(([method, info]) => <div className="method-row" key={method}><div><strong>{method}</strong><small>{info.count} transactions recorded</small></div><strong>{currency(info.amount)}</strong></div>)}
                 {paymentMethods.length === 0 && <div className="inline-empty">No payment methods recorded.</div>}
               </section>
@@ -353,7 +419,7 @@ export default function App() {
           </div>
           <section className="card source-provenance texture-grain reveal" style={{ '--order': 3 } as CSSProperties}>
             <h2>Source &amp; reconciliation</h2>
-            <p>{gmailConnected ? 'Gmail import is configured. Check imported records before relying on these totals.' : 'All transactions shown are demo or locally entered records. No Gmail messages or live bank balances were accessed.'}</p>
+            <p>{gmailConnected ? 'Gmail import is configured. Check imported records before relying on these totals.' : personalMode ? 'These are local records; your bank balance is never automatically synchronized.' : 'All transactions shown are demo. No Gmail messages or live bank balances were accessed.'}</p>
           </section>
           <div className="section-head desktop-transaction-heading"><div><h2>All transactions</h2><p>Recorded activity; categories can always be corrected.</p></div><Pill tone="blue">{tx.length} records</Pill></div>
           <section className="card full-card texture-grain desktop-transaction-table reveal">
@@ -378,7 +444,7 @@ export default function App() {
               <span className="avatar">{t.merchant.charAt(0)}</span>
               <div className="mobile-transaction-meta">
                 <button onClick={() => openReview(t)}>{t.merchant}</button>
-                <small>{t.method} · {t.date} · demo</small>
+                <small>{t.method} · {t.date} · {personalMode ? 'personal' : 'demo'}</small>
                 <CategorySelector transaction={t} disabled={categorySavingId !== null} onSelect={selected => void saveCategoryInline(t, selected)} />
               </div>
               <strong className={t.kind === 'income' ? 'positive' : ''}>{t.kind === 'income' ? '+' : '−'}{currency(t.amount)}</strong>
@@ -398,7 +464,7 @@ export default function App() {
           <section className="card savings-streak texture-ticks reveal" style={{ '--order': 3 } as CSSProperties}><div><h2>Weekly saving streak</h2><strong>{data.streak_weeks} consecutive weeks</strong><p>Only actual recorded allocations count toward your streak. No fabricated demo history.</p></div><div className="week-boxes">{'MTWTFSS'.split('').map((d, i) => <span className={i < Math.min(data.streak_weeks, 7) ? 'filled' : ''} key={i}>{d}</span>)}</div></section>
         </>}
         {page === 'Reports' && <>
-          <div className="report-kpis"><button className="card reveal" onClick={() => setDrawer('cashflow')}><div className="kicker">INCOME</div><strong>{currency(totals.income)}</strong><small>November demo</small></button><button className="card reveal" style={{ '--order': 1 } as CSSProperties} onClick={() => setDrawer('cashflow')}><div className="kicker">EXPENSES</div><strong>{currency(totals.expense)}</strong><small>November demo</small></button><button className="card report-net texture-stack reveal" style={{ '--order': 2 } as CSSProperties} onClick={() => setDrawer('score')}><div className="kicker">NET CASH FLOW</div><strong>{currency(totals.income - totals.expense)}</strong><small>Not equal to bank account balance</small></button></div>
+          <div className="report-kpis"><button className="card reveal" onClick={() => setDrawer('cashflow')}><div className="kicker">INCOME</div><strong>{currency(totals.income)}</strong><small>{personalMode ? 'Personal records' : 'Demo records'}</small></button><button className="card reveal" style={{ '--order': 1 } as CSSProperties} onClick={() => setDrawer('cashflow')}><div className="kicker">EXPENSES</div><strong>{currency(totals.expense)}</strong><small>{personalMode ? 'Personal records' : 'Demo records'}</small></button><button className="card report-net texture-stack reveal" style={{ '--order': 2 } as CSSProperties} onClick={() => setDrawer('score')}><div className="kicker">NET CASH FLOW</div><strong>{currency(totals.income - totals.expense)}</strong><small>Not equal to bank account balance</small></button></div>
           <div className="report-main"><section className="card texture-grid reveal" style={{ '--order': 3 } as CSSProperties}><h2>Income and expenses</h2><p>Based only on transactions stored locally</p>{report?.months.map((m, i) => <div className="report-month" key={m.month}><strong>{m.month}</strong><div className="stacked-bar"><span className="income-bar" style={{ width: `${m.income / Math.max(m.income, m.expense, 1) * 100}%` }} /><span className="expense-bar" style={{ width: `${m.expense / Math.max(m.income, m.expense, 1) * 100}%` }} /></div><small>{currency(m.income)} in · {currency(m.expense)} out</small><span className="sr-only">Month {i + 1}</span></div>)}</section><section className="card texture-grain reveal" style={{ '--order': 4 } as CSSProperties}><h2>Spending breakdown</h2><p>Categories use your stored corrections</p><div className="category-list">{spendCategories.map(([name, amount]) => <div className="category-row" key={name}><div><span>{name}</span><span>{compact(amount)}</span></div><Progress value={amount / maxCategory * 100}/></div>)}</div></section></div>
         </>}
       </main>}
@@ -409,7 +475,49 @@ export default function App() {
       {drawer === 'balance' && <><div className="drawer-value">{currency(available)}</div><p>Recorded balance minus virtual goal allocations. This is not a verified live bank balance.</p><DetailRow label="Bank balance" value={currency(data.balance.bank_balance)} /><DetailRow label="Allocated" value={currency(data.balance.reserved)} /><DetailRow label="Last manually verified" value={data.balance.last_verified || 'Unverified'} /><button className="primary" onClick={() => { setDrawer('none'); setBankBalance(String(data.balance.bank_balance)); setReconcile(true); }}>Reconcile actual balance</button></>}
       {drawer === 'reserved' && <><div className="drawer-value">{currency(data.balance.reserved)}</div><p>Virtual goals reserve money within your existing balance, without transferring it.</p>{data.goals.map(g => <DetailRow key={g.id} label={g.name} value={currency(g.allocated)}/>)}<button className="primary" onClick={() => changePage('Goals')}>View goals</button></>}
       {drawer === 'score' && <><div className="drawer-value">{data.score ?? '—'} / 100</div><p>{data.score_disclaimer}. The first-version score uses the recorded surplus-to-income ratio. It is not financial advice or an official rating.</p><DetailRow label="Income" value={currency(totals.income)} /><DetailRow label="Expenses" value={currency(totals.expense)} /></>}
-      {drawer === 'sync' && <><div className="drawer-value">{gmailConnected ? 'Import configured' : 'Gmail not linked'}</div><p>{data.sync.message}</p><DetailRow label="Data source" value={gmailConnected ? 'Configured Gmail import' : 'Local demo records'} /><DetailRow label="Automatic import" value={gmailConnected ? 'Enabled' : 'Disabled'} /><DetailRow label="Live bank balance" value="Not connected" /><button className="primary" onClick={() => changePage('Transactions')}>View recorded transactions</button></>}
+      {drawer === 'sync' && <div className="gmail-drawer">
+        <div className="drawer-value">{gmailStatus?.connected ? 'Gmail authorized' : 'Gmail not linked'}</div>
+        <p>{gmailStatus?.message || data.sync.message}</p>
+        {gmailStatus && !gmailStatus.personal_mode && <p className="gmail-error">Real Gmail import is disabled in the demo database. Set PENNYGLIDE_DATA_MODE=personal and PENNYGLIDE_DB_PATH=data/pennyglide-personal.sqlite3 in backend-rust/.env, then restart Rust.</p>}
+        <DetailRow label="Mailbox access" value="Read-only Gmail (requires your consent)" />
+        <DetailRow label="Bank account access" value="None — bank balance remains manually verified" />
+        <DetailRow label="Sender filter" value={gmailStatus?.senders_configured ? 'Configured locally' : 'Not configured — sync blocked'} />
+        <DetailRow label="Last email scan" value={gmailStatus?.last_sync ? new Date(gmailStatus.last_sync).toLocaleString() : 'Never'} />
+        <DetailRow label="Pending review" value={String(gmailStatus?.pending ?? 0)} />
+        {!gmailStatus?.configured && <p className="gmail-help">Place your Google Desktop OAuth JSON at backend-rust/config/google-oauth-client.json and restart Rust. Never commit credentials to Git.</p>}
+        {gmailStatus?.configured && !gmailStatus.connected && <button className="primary" disabled={gmailBusy} onClick={() => void gmailConnect()}>Connect Gmail with Google OAuth <ArrowRight size={16}/></button>}
+        {gmailStatus?.connected && <>
+          <div className="gmail-actions">
+            <button className="primary" disabled={gmailBusy || !gmailStatus.senders_configured || !gmailStatus.personal_mode} onClick={() => void gmailSync()}>Scan Gmail now <RefreshCw size={16}/></button>
+            <button className="secondary" disabled={gmailBusy} onClick={() => void gmailDisconnect()}>Disconnect Gmail</button>
+          </div>
+          {!gmailStatus.senders_configured && <p className="gmail-help">Add the actual bank sender address(es) to PENNYGLIDE_GMAIL_SENDERS in backend-rust/.env and restart Rust. Never guess a sender domain.</p>}
+        </>}
+        {gmailStatus?.last_error && <p className="gmail-error">{gmailStatus.last_error}</p>}
+        <h3 className="gmail-subheading">Email candidates — confirm before recording</h3>
+        <p className="gmail-help">Candidates are not verified bank transactions. Reports only update after confirmation.</p>
+        <div className="gmail-candidates">
+          {gmailCandidates.map(candidate => <div className="gmail-candidate" key={candidate.id}>
+            <div className="gmail-candidate-summary">
+              <strong>{candidate.merchant}</strong><span>{candidate.date} · {candidate.method} · {candidate.kind}</span>
+              <b>{candidate.kind==='expense' ? '−' : '+'}{currency(candidate.amount)}</b>
+            </div>
+            <label>Category
+              <select value={gmailChoices[candidate.id] || (candidate.kind==='income' ? 'Income' : '')}
+                onChange={e=>setGmailChoices(prev=>({...prev,[candidate.id]:e.target.value}))}
+                disabled={gmailBusy}>
+                <option value="" disabled>Select a category</option>
+                {categoryOptions.map(option=><option value={option} key={option}>{option}</option>)}
+              </select>
+            </label>
+            <div className="gmail-actions">
+              <button className="primary" disabled={gmailBusy || !(gmailChoices[candidate.id] || candidate.kind==='income')} onClick={()=>void gmailDecision(candidate.id,'approve')}>Confirm &amp; add</button>
+              <button className="secondary" disabled={gmailBusy} onClick={()=>void gmailDecision(candidate.id,'reject')}>Ignore</button>
+            </div>
+          </div>)}
+          {gmailCandidates.length===0 && <p className="gmail-help">No pending Gmail candidates.</p>}
+        </div>
+      </div>}
       {drawer === 'cashflow' && <><div className="drawer-value">{currency(totals.income - totals.expense)}</div><p>Recorded net cash flow. This is not the same as your latest bank balance.</p><DetailRow label="Income" value={currency(totals.income)}/><DetailRow label="Expenses" value={currency(totals.expense)}/><button className="primary" onClick={() => changePage('Reports')}>View reports</button></>}
       {drawer === 'categories' && <><p>Payment method is different from spending category.</p>{spendCategories.map(([name, amount]) => <DetailRow key={name} label={name} value={currency(amount)}/>)}<button className="primary" onClick={() => changePage('Transactions')}>Review transactions</button></>}
       {drawer === 'streak' && <><div className="drawer-value">{data.streak_weeks} weeks</div><p>Streaks count recorded allocation weeks; no past activity is invented.</p><button className="primary" onClick={() => changePage('Goals')}>View goals</button></>}

@@ -1,4 +1,4 @@
-import type { Dashboard, Goal, Report, Simulation, Transaction } from './types';
+import type { Dashboard, GmailCandidate, GmailStatus, GmailSyncSummary, Goal, Report, Simulation, Transaction } from './types';
 
 export async function request<T>(endpoint: string, init?: RequestInit): Promise<T> {
   let response: Response;
@@ -17,6 +17,13 @@ export async function request<T>(endpoint: string, init?: RequestInit): Promise<
 }
 export const api = {
   dashboard: () => request<Dashboard>('/dashboard'),
+  gmailStatus: () => request<GmailStatus>('/gmail/status'),
+  gmailConnect: () => request<{ authorization_url: string }>('/gmail/connect', { method: 'POST' }),
+  gmailDisconnect: () => request<{ ok: boolean }>('/gmail/disconnect', { method: 'POST' }),
+  gmailSync: () => request<GmailSyncSummary>('/gmail/sync', { method: 'POST' }),
+  gmailCandidates: () => request<GmailCandidate[]>('/gmail/candidates'),
+  gmailApprove: (id: number, category: string) => request<{ ok: boolean }>('/gmail/candidates/' + id + '/approve', { method: 'POST', body: JSON.stringify({ category }) }),
+  gmailReject: (id: number) => request<{ ok: boolean }>('/gmail/candidates/' + id + '/reject', { method: 'POST' }),
   transactions: () => request<Transaction[]>('/transactions'),
   reports: () => request<Report>('/reports'),
   simulator: (price: number, saved: number, monthly?: number) => request<Simulation>(`/simulator?price=${Math.max(1, Math.round(price))}&saved=${Math.max(0, Math.round(saved))}${monthly === undefined ? '' : `&monthly=${Math.round(monthly)}`}`),

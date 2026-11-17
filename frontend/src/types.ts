@@ -2,13 +2,27 @@ export interface MoneyState { bank_balance: number; reserved: number; available:
 export interface Transaction { id: number; source_id: string; date: string; merchant: string; amount: number; kind: 'income' | 'expense'; method: string; category: string; needs_review: number; description: string }
 export interface Goal { id: number; name: string; target: number; allocated: number; funded: number; progress: number }
 export interface Dashboard {
+  data_mode?: 'demo' | 'personal';
   balance: MoneyState; totals: { income: number; expense: number }; score: number | null;
   score_disclaimer: string; goals: Goal[]; streak_weeks: number; review_count: number;
   transactions: Transaction[]; categories: Record<string, number>; methods: Record<string, number>;
-  sync: { enabled: boolean; mode: string; interval_minutes: number; message: string }
+  sync: { enabled: boolean; mode: string; interval_minutes: number; message: string;
+    connected?: boolean; configured?: boolean; senders_configured?: boolean; personal_mode?: boolean;
+    pending?: number; last_sync?: string | null; last_error?: string | null; }
 }
 export interface Scenario { label: string; monthly: number; months: number | null }
 export interface Simulation { price: number; saved: number; needed: number; monthly_capacity: number; scenarios: Scenario[]; disclaimer: string }
 export interface Report { months: { month: string; income: number; expense: number }[]; categories: Record<string, number>; totals: { income: number; expense: number } }
 export type Page = 'Dashboard' | 'Transactions' | 'Simulator' | 'Goals' | 'Reports';
 export type Drawer = 'balance' | 'reserved' | 'score' | 'sync' | 'cashflow' | 'categories' | 'streak' | 'none';
+
+export interface GmailStatus {
+  enabled: boolean; mode: string; connected: boolean; configured: boolean; personal_mode: boolean;
+  senders_configured: boolean; interval_minutes: number; last_sync: string | null;
+  pending: number; last_error: string | null; message: string;
+}
+export interface GmailCandidate {
+  id: number; date: string; merchant: string; amount: number;
+  kind: 'income' | 'expense'; method: string; category: string;
+}
+export interface GmailSyncSummary { scanned: number; pending_added: number; skipped: number; duplicates: number; truncated: boolean }

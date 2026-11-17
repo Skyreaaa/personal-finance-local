@@ -1,3 +1,6 @@
 target/
 data/
 .env
+
+config/google-oauth-client.json
+.env

@@ -1,0 +1,10 @@
+{
+  "installed": {
+    "client_id": "YOUR_GOOGLE_DESKTOP_OAUTH_CLIENT_ID",
+    "project_id": "your-google-cloud-project-id",
+    "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+    "token_uri": "https://oauth2.googleapis.com/token",
+    "client_secret": "YOUR_GOOGLE_DESKTOP_CLIENT_SECRET",
+    "redirect_uris": ["http://localhost"]
+  }
+}

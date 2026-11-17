@@ -1,0 +1,407 @@
+//! Gmail OAuth / candidate import for a single-user, Windows local-first application.
+//! No mailbox bodies or OAuth tokens are stored in SQLite; tokens use Windows Credential Manager.
+use crate::{lock, invalid, not_found, parse_notification, ApiError, ApiResult, AppState};
+use axum::{extract::{Path, Query, State}, http::StatusCode, response::Redirect, Json};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use chrono::{TimeZone, Utc};
+use keyring::Entry;
+use rand::{rngs::OsRng, RngCore};
+use reqwest::Client;
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{env, sync::Arc, time::{Duration, Instant}};
+use tokio::sync::{Mutex, Semaphore};
+use url::Url;
+
+const SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
+const REDIRECT: &str = "http://127.0.0.1:9998/api/gmail/callback";
+const KEYRING_SERVICE: &str = "pennyglide-local";
+const KEYRING_USER: &str = "gmail-readonly-refresh";
+const MAX_PAGES: usize = 5;
+const MAX_PER_PAGE: usize = 100;
+
+#[derive(Clone)]
+pub struct GmailService {
+    pub http: Client,
+    client: Option<GoogleClient>,
+    senders: Arc<Vec<String>>,
+    oauth_pending: Arc<Mutex<Option<PendingOAuth>>>,
+    access: Arc<Mutex<Option<AccessToken>>>,
+    pub sync_gate: Arc<Semaphore>,
+    last_error: Arc<Mutex<Option<String>>>,
+}
+#[derive(Clone, Deserialize)]
+struct InstalledClient {client_id: String, client_secret: String}
+#[derive(Deserialize)]
+struct CredentialsFile {installed: InstalledClient}
+#[derive(Clone)]
+struct GoogleClient {client_id: String, client_secret: String}
+struct PendingOAuth {state: String, verifier: String, created: Instant}
+struct AccessToken {value: String, expires: Instant}
+#[derive(Deserialize)]
+struct GoogleToken {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: Option<u64>,
+    scope: Option<String>,
+}
+#[derive(Deserialize)]
+struct OAuthCallback {code: Option<String>, state: Option<String>, error: Option<String>}
+#[derive(Deserialize)]
+struct MessageList {messages: Option<Vec<MessageId>>, #[serde(rename="nextPageToken")] next_page_token: Option<String>}
+#[derive(Deserialize)]
+struct MessageId {id: String}
+#[derive(Deserialize)]
+struct Profile {#[serde(rename="emailAddress")] email_address: Option<String>}
+#[derive(Deserialize)]
+pub struct ApproveInput {category: String}
+#[derive(Serialize)]
+pub struct SyncSummary { scanned: usize, pending_added: usize, skipped: usize, duplicates: usize, truncated: bool }
+fn problem(status: StatusCode, message: impl Into<String>) -> ApiError {ApiError(status,message.into())}
+fn ensure_personal_database(state:&AppState)->ApiResult<()>{
+    let db=lock(state)?;
+    let mode=db.query_row("SELECT value FROM settings WHERE key='data_mode'",[],|r|r.get::<_,String>(0)).optional()?;
+    if mode.as_deref()!=Some("personal"){
+        return Err(problem(StatusCode::CONFLICT,
+            "Live Gmail import requires a separate personal SQLite database. Set PENNYGLIDE_DATA_MODE=personal and PENNYGLIDE_DB_PATH=data/pennyglide-personal.sqlite3, then restart Rust."));
+    }
+    Ok(())
+}
+
+fn storage_entry() -> Result<Entry, keyring::Error> {Entry::new(KEYRING_SERVICE,KEYRING_USER)}
+fn read_refresh() -> Option<String> {storage_entry().ok()?.get_password().ok().filter(|s| !s.is_empty())}
+fn save_refresh(refresh: &str) -> ApiResult<()> {
+    storage_entry().map_err(|_|problem(StatusCode::INTERNAL_SERVER_ERROR,"Windows credential store is unavailable"))?
+        .set_password(refresh).map_err(|_|problem(StatusCode::INTERNAL_SERVER_ERROR,"Could not secure Gmail credentials in Windows Credential Manager"))
+}
+fn delete_refresh() -> ApiResult<()> {
+    let entry=storage_entry().map_err(|_|problem(StatusCode::INTERNAL_SERVER_ERROR,"Windows credential store is unavailable"))?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry)=>Ok(()),
+        Err(_)=>Err(problem(StatusCode::INTERNAL_SERVER_ERROR,"Could not remove saved Google credentials")),
+    }
+}
+async fn load_refresh() -> Option<String> {tokio::task::spawn_blocking(read_refresh).await.ok().flatten()}
+async fn store_refresh(value:String)->ApiResult<()> {
+    tokio::task::spawn_blocking(move || save_refresh(&value)).await
+        .map_err(|_|problem(StatusCode::INTERNAL_SERVER_ERROR,"Credential storage task failed"))?
+}
+async fn remove_refresh()->ApiResult<()> {
+    tokio::task::spawn_blocking(delete_refresh).await
+        .map_err(|_|problem(StatusCode::INTERNAL_SERVER_ERROR,"Credential deletion task failed"))?
+}
+fn random_string()->String {let mut bytes=[0u8;32];OsRng.fill_bytes(&mut bytes);URL_SAFE_NO_PAD.encode(bytes)}
+fn validate_sender(value: &str)->Option<String> {
+    let address=value.trim().to_ascii_lowercase();
+    if address.len()>254||address.len()<5||address.chars().any(|c|c.is_whitespace()||"{}()\"'\\|".contains(c)) {return None}
+    let (local,domain)=address.split_once('@')?;
+    if local.is_empty()||!domain.contains('.')||domain.starts_with('.')||domain.ends_with('.') {return None}
+    if !address.chars().all(|c|c.is_ascii_alphanumeric()||"@._+-".contains(c)) {return None}
+    Some(address)
+}
+fn sender_from_header(value: &str)->Option<String> {
+    let value=value.trim();
+    let address=if let Some((_,tail))=value.rsplit_once('<') {
+        tail.split_once('>')?.0.trim()
+    }else{value};
+    validate_sender(address)
+}
+fn config()->Option<GoogleClient>{
+    let path=env::var("PENNYGLIDE_GOOGLE_CLIENT_FILE").unwrap_or_else(|_|"config/google-oauth-client.json".into());
+    let bytes=std::fs::read_to_string(path).ok()?;
+    let v:CredentialsFile=serde_json::from_str(&bytes).ok()?;
+    if v.installed.client_id.trim().is_empty()||v.installed.client_secret.trim().is_empty(){return None}
+    Some(GoogleClient{client_id:v.installed.client_id,client_secret:v.installed.client_secret})
+}
+impl GmailService {
+    pub fn new()->Result<Self, Box<dyn std::error::Error>>{
+        let sender_list=env::var("PENNYGLIDE_GMAIL_SENDERS").unwrap_or_default();
+        let senders=sender_list.split(',').filter_map(validate_sender).collect::<Vec<_>>();
+        Ok(Self{
+            http:Client::builder().timeout(Duration::from_secs(25)).build()?,
+            client:config(),senders:Arc::new(senders),
+            oauth_pending:Arc::new(Mutex::new(None)),
+            access:Arc::new(Mutex::new(None)),
+            sync_gate:Arc::new(Semaphore::new(1)),
+            last_error:Arc::new(Mutex::new(None)),
+        })
+    }
+    async fn authorized_token(&self)->ApiResult<String>{
+        if let Some(access)=self.access.lock().await.as_ref() {
+            if access.expires>Instant::now()+Duration::from_secs(30) {return Ok(access.value.clone())}
+        }
+        let client=self.client.as_ref().ok_or_else(||invalid("Configure your local Google Desktop OAuth credentials first"))?;
+        let refresh=load_refresh().await.ok_or_else(||problem(StatusCode::UNAUTHORIZED,"Gmail is not connected; authorize from the app"))?;
+        let res=self.http.post("https://oauth2.googleapis.com/token")
+            .form(&[("client_id",client.client_id.as_str()),("client_secret",client.client_secret.as_str()),
+                ("refresh_token",refresh.as_str()),("grant_type","refresh_token")])
+            .send().await.map_err(|_|problem(StatusCode::BAD_GATEWAY,"Could not refresh Google access token"))?;
+        if !res.status().is_success(){return Err(problem(StatusCode::UNAUTHORIZED,"Google authorization expired or revoked; reconnect Gmail"))}
+        let token:GoogleToken=res.json().await.map_err(|_|problem(StatusCode::BAD_GATEWAY,"Invalid OAuth refresh response"))?;
+        if token.access_token.is_empty(){return Err(problem(StatusCode::BAD_GATEWAY,"Google returned no access token"))}
+        let expires=Instant::now()+Duration::from_secs(token.expires_in.unwrap_or(3600).saturating_sub(90).max(60));
+        *self.access.lock().await=Some(AccessToken{value:token.access_token.clone(),expires});
+        Ok(token.access_token)
+    }
+}
+pub async fn summary(state:&AppState)->Value{
+    let has_client=state.gmail.client.is_some();
+    let has_senders=!state.gmail.senders.is_empty();
+    let connected=has_client&&load_refresh().await.is_some();
+    let personal=ensure_personal_database(state).is_ok();
+    let last_sync= {
+        let db=lock(state);
+        db.ok().and_then(|db|db.query_row("SELECT value FROM settings WHERE key='gmail_last_sync'",[],|r|r.get::<_,String>(0)).optional().ok().flatten())
+    };
+    let pending={
+        let db=lock(state);
+        db.ok().and_then(|db|db.query_row("SELECT COUNT(*) FROM gmail_candidates WHERE status='pending'",[],|r|r.get::<_,i64>(0)).ok()).unwrap_or(0)
+    };
+    let error=state.gmail.last_error.lock().await.clone();
+    json!({
+        "enabled":connected&&has_senders&&personal,
+        "mode":if connected&&has_senders&&personal {"gmail"} else {"demo"},
+        "personal_mode":personal,
+        "connected":connected,
+        "configured":has_client,
+        "senders_configured":has_senders,
+        "interval_minutes":3,
+        "last_sync":last_sync,
+        "pending":pending,
+        "message":if !personal{"Personal database not enabled. Live Gmail sync is blocked to avoid mixing demo and real transactions."}
+            else if !has_client{"Google OAuth credentials are not configured on this device"}
+            else if !connected{"Gmail is not connected. No emails were accessed."}
+            else if !has_senders{"Connected but no verified bank sender allowlist configured. No emails were scanned."}
+            else{"Gmail read-only import is active; candidate transactions require review."},
+        "last_error":error,
+    })
+}
+pub async fn status(State(state):State<AppState>)->Json<Value>{Json(summary(&state).await)}
+pub async fn connect(State(state):State<AppState>)->ApiResult<Json<Value>>{
+    let client=state.gmail.client.as_ref().ok_or_else(||invalid("Download Google Desktop OAuth JSON to backend-rust/config/google-oauth-client.json first"))?;
+    let verifier=random_string();
+    let state_token=random_string();
+    let challenge=URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    *state.gmail.oauth_pending.lock().await=Some(PendingOAuth{state:state_token.clone(),verifier,created:Instant::now()});
+    let mut url=Url::parse("https://accounts.google.com/o/oauth2/v2/auth")
+        .map_err(|_|problem(StatusCode::INTERNAL_SERVER_ERROR,"OAuth URL unavailable"))?;
+    url.query_pairs_mut()
+        .append_pair("response_type","code").append_pair("client_id",&client.client_id)
+        .append_pair("redirect_uri",REDIRECT).append_pair("scope",SCOPE)
+        .append_pair("access_type","offline").append_pair("prompt","consent")
+        .append_pair("code_challenge_method","S256").append_pair("code_challenge",&challenge)
+        .append_pair("state",&state_token);
+    Ok(Json(json!({"authorization_url":url.to_string()})))
+}
+pub async fn callback(State(state):State<AppState>,Query(q):Query<OAuthCallback>)->ApiResult<Redirect>{
+    if q.error.is_some(){return Err(problem(StatusCode::BAD_REQUEST,"Google authorization was declined or cancelled"))}
+    let code=q.code.ok_or_else(||invalid("OAuth response has no authorization code"))?;
+    let returned=q.state.ok_or_else(||invalid("OAuth response has no state"))?;
+    let pending=state.gmail.oauth_pending.lock().await.take()
+        .ok_or_else(||invalid("No OAuth request is awaiting confirmation"))?;
+    if pending.created.elapsed()>Duration::from_secs(600)||pending.state!=returned {
+        return Err(problem(StatusCode::BAD_REQUEST,"OAuth state is invalid or expired"))
+    }
+    let client=state.gmail.client.as_ref().ok_or_else(||invalid("Google OAuth settings missing"))?;
+    let result=state.gmail.http.post("https://oauth2.googleapis.com/token")
+        .form(&[("client_id",client.client_id.as_str()),("client_secret",client.client_secret.as_str()),
+            ("code",code.as_str()),("code_verifier",pending.verifier.as_str()),
+            ("redirect_uri",REDIRECT),("grant_type","authorization_code")])
+        .send().await.map_err(|_|problem(StatusCode::BAD_GATEWAY,"Google token exchange failed"))?;
+    if !result.status().is_success(){return Err(problem(StatusCode::BAD_GATEWAY,"Google rejected the OAuth code"))}
+    let token:GoogleToken=result.json().await.map_err(|_|problem(StatusCode::BAD_GATEWAY,"Invalid token response"))?;
+    if !token.scope.as_deref().unwrap_or_default().split_whitespace().any(|s|s==SCOPE){
+        return Err(problem(StatusCode::FORBIDDEN,"Read-only Gmail permission was not granted"))
+    }
+    let refresh=token.refresh_token.or(load_refresh().await)
+        .ok_or_else(||problem(StatusCode::UNAUTHORIZED,"No refresh token; revoke earlier consent and reconnect"))?;
+    // Confirm the token is accepted for the current Google account BEFORE saving it.
+    let check=state.gmail.http.get("https://gmail.googleapis.com/gmail/v1/users/me/profile")
+        .bearer_auth(&token.access_token).send().await.map_err(|_|problem(StatusCode::BAD_GATEWAY,"Could not verify Gmail access"))?;
+    if !check.status().is_success(){return Err(problem(StatusCode::FORBIDDEN,"Google refused Gmail access"))}
+    let profile:Profile=check.json().await.map_err(|_|problem(StatusCode::BAD_GATEWAY,"Could not read Gmail profile"))?;
+    if profile.email_address.as_deref().unwrap_or_default().is_empty(){
+        return Err(problem(StatusCode::BAD_GATEWAY,"Google profile did not contain an email address"))
+    }
+    store_refresh(refresh).await?;
+    *state.gmail.access.lock().await=Some(AccessToken{
+        value:token.access_token,
+        expires:Instant::now()+Duration::from_secs(token.expires_in.unwrap_or(3600).saturating_sub(90).max(60)),
+    });
+    Ok(Redirect::to("http://127.0.0.1:9999/?gmail=connected"))
+}
+pub async fn disconnect(State(state):State<AppState>)->ApiResult<Json<Value>>{
+    // Remove local authorization; approved financial history and local review decisions are retained.
+    remove_refresh().await?;
+    *state.gmail.access.lock().await=None;
+    *state.gmail.oauth_pending.lock().await=None;
+    Ok(Json(json!({"ok":true,"message":"Local Gmail credentials removed. You can also revoke Pennyglide access in your Google Account."})))
+}
+fn header<'a>(message:&'a Value,key:&str)->Option<&'a str>{
+    message.get("payload")?.get("headers")?.as_array()?
+        .iter().find(|h|h.get("name").and_then(Value::as_str).is_some_and(|name|name.eq_ignore_ascii_case(key)))?
+        .get("value")?.as_str()
+}
+fn plaintext(message:&Value)->Option<String>{
+    fn recur(v:&Value,depth:usize)->Option<String>{
+        if depth>8{return None}
+        let mime=v.get("mimeType").and_then(Value::as_str).unwrap_or("");
+        if mime.eq_ignore_ascii_case("text/plain"){
+            let b=v.get("body")?.get("data")?.as_str()?;
+            let decoded=URL_SAFE_NO_PAD.decode(b.trim_end_matches('=')).ok()?;
+            return Some(String::from_utf8_lossy(&decoded).chars().take(15000).collect());
+        }
+        let parts=v.get("parts").and_then(Value::as_array)?;
+        for part in parts{if let Some(text)=recur(part,depth+1){return Some(text)}}
+        None
+    }
+    recur(message.get("payload")?,0)
+}
+async fn gmail_get(service:&GmailService,token:&str,url:&str,query:Vec<(&str,String)>)->ApiResult<Value>{
+    let response=service.http.get(url).bearer_auth(token).query(&query).send().await
+        .map_err(|_|problem(StatusCode::BAD_GATEWAY,"Could not reach the Gmail API"))?;
+    if !response.status().is_success(){return Err(problem(StatusCode::BAD_GATEWAY,format!("Gmail API returned HTTP {}",response.status().as_u16())))}
+    response.json().await.map_err(|_|problem(StatusCode::BAD_GATEWAY,"Could not decode Gmail response"))
+}
+pub async fn sync_inner(state:&AppState)->ApiResult<SyncSummary>{
+    ensure_personal_database(state)?;
+    if state.gmail.senders.is_empty(){return Err(invalid("Configure PENNYGLIDE_GMAIL_SENDERS before syncing"))}
+    if state.gmail.client.is_none(){return Err(invalid("Google OAuth credentials not configured"))}
+    let _permit=state.gmail.sync_gate.clone().try_acquire_owned()
+        .map_err(|_|problem(StatusCode::CONFLICT,"Gmail sync is already running"))?;
+    let token=state.gmail.authorized_token().await?;
+    let filters=state.gmail.senders.iter().map(|s|format!("from:{s}")).collect::<Vec<_>>().join(" ");
+    let query=format!("{{{filters}}} newer_than:90d");
+    let mut cursor:Option<String>=None;
+    let mut result=SyncSummary{scanned:0,pending_added:0,skipped:0,duplicates:0,truncated:false};
+    for page in 0..MAX_PAGES {
+        let mut q=vec![("q",query.clone()),("maxResults",MAX_PER_PAGE.to_string())];
+        if let Some(value)=&cursor{q.push(("pageToken",value.clone()))}
+        let url="https://gmail.googleapis.com/gmail/v1/users/me/messages";
+        let listing=gmail_get(&state.gmail,&token,url,q).await?;
+        let ids:MessageList=serde_json::from_value(listing)
+            .map_err(|_|problem(StatusCode::BAD_GATEWAY,"Invalid Gmail message listing"))?;
+        for item in ids.messages.unwrap_or_default() {
+            if item.id.len()>150 || !item.id.chars().all(|c|c.is_ascii_hexdigit()) {result.skipped+=1;continue}
+            let seen={
+                let db=lock(state)?;
+                db.query_row("SELECT 1 FROM gmail_seen WHERE email_id=?1",[&item.id],|r|r.get::<_,i64>(0)).optional()?.is_some()
+            };
+            if seen{result.duplicates+=1;continue}
+            let full=gmail_get(&state.gmail,&token,
+                &format!("https://gmail.googleapis.com/gmail/v1/users/me/messages/{}",item.id),
+                vec![("format","full".into())]).await?;
+            result.scanned+=1;
+            let sender=header(&full,"From").and_then(sender_from_header);
+            let trusted=sender.as_deref().is_some_and(|s|state.gmail.senders.iter().any(|x|x==s));
+            let subject=header(&full,"Subject").unwrap_or_default();
+            let body=plaintext(&full);
+            let parsed=if trusted {body.as_deref().and_then(|b|parse_notification(subject,b))}else{None};
+            let millis=full.get("internalDate").and_then(Value::as_str).and_then(|s|s.parse::<i64>().ok()).unwrap_or(0);
+            let day=Utc.timestamp_millis_opt(millis).single()
+                .map(|d|d.with_timezone(&chrono::FixedOffset::east_opt(7*3600).expect("fixed offset")).date_naive().to_string())
+                .unwrap_or_else(||Utc::now().date_naive().to_string());
+            {
+                let db=lock(state)?;
+                // Mark seen and store only structured fields, never the email content.
+                let tr=db.unchecked_transaction()?;
+                if let Some(p)=parsed{
+                    tr.execute("INSERT OR IGNORE INTO gmail_candidates(email_id,date,merchant,amount,kind,method,category,status) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending')",
+                        params![item.id,day,p.merchant,p.amount,p.kind,p.method,p.category])?;
+                    result.pending_added+=1;
+                }else{result.skipped+=1}
+                tr.execute("INSERT OR IGNORE INTO gmail_seen(email_id,status) VALUES(?1,?2)",
+                    params![item.id,if trusted {"processed"}else{"sender_rejected"}])?;
+                tr.commit()?;
+            }
+        }
+        cursor=ids.next_page_token;
+        if cursor.is_none(){break}
+        if page==MAX_PAGES-1 {result.truncated=true}
+    }
+    {
+        let db=lock(state)?;
+        db.execute("INSERT INTO settings(key,value) VALUES('gmail_last_sync',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [Utc::now().to_rfc3339()])?;
+    }
+    *state.gmail.last_error.lock().await=None;
+    Ok(result)
+}
+pub async fn sync(State(state):State<AppState>)->ApiResult<Json<SyncSummary>>{
+    let result=sync_inner(&state).await;
+    if let Err(e)=&result{*state.gmail.last_error.lock().await=Some(e.1.clone());}
+    result.map(Json)
+}
+pub async fn candidates(State(state):State<AppState>)->ApiResult<Json<Vec<Value>>>{
+    let db=lock(&state)?;
+    let mut q=db.prepare("SELECT id,date,merchant,amount,kind,method,category FROM gmail_candidates WHERE status='pending' ORDER BY date DESC,id DESC LIMIT 150")?;
+    let rows=q.query_map([],|r|Ok(json!({
+        "id":r.get::<_,i64>(0)?,"date":r.get::<_,String>(1)?,
+        "merchant":r.get::<_,String>(2)?,"amount":r.get::<_,i64>(3)?,
+        "kind":r.get::<_,String>(4)?,"method":r.get::<_,String>(5)?,
+        "category":r.get::<_,String>(6)?,
+    })))?;
+    Ok(Json(rows.collect::<rusqlite::Result<Vec<_>>>()?))
+}
+pub async fn approve(State(state):State<AppState>,Path(id):Path<i64>,Json(p):Json<ApproveInput>)->ApiResult<Json<Value>>{
+    ensure_personal_database(&state)?;
+    let category=p.category.trim();
+    if category.len()<2||category.len()>60{return Err(invalid("Select a valid category"))}
+    let mut db=lock(&state)?;
+    let tr=db.transaction()?;
+    let candidate=tr.query_row(
+        "SELECT email_id,date,merchant,amount,kind,method FROM gmail_candidates WHERE id=?1 AND status='pending'",
+        [id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+            r.get::<_,i64>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?))
+    ).optional()?.ok_or_else(||not_found("Candidate not found or already reviewed"))?;
+    let source_id=format!("gmail:{}",candidate.0);
+    let inserted=tr.execute(
+        "INSERT OR IGNORE INTO transactions(source_id,date,merchant,amount,kind,method,category,needs_review,description) VALUES(?1,?2,?3,?4,?5,?6,?7,0,'Confirmed Gmail candidate; email body not stored')",
+        params![source_id,candidate.1,candidate.2,candidate.3,candidate.4,candidate.5,category])?;
+    tr.execute("UPDATE gmail_candidates SET status='approved' WHERE id=?1",[id])?;
+    tr.commit()?;
+    Ok(Json(json!({"ok":true,"imported":inserted==1})))
+}
+pub async fn reject(State(state):State<AppState>,Path(id):Path<i64>)->ApiResult<Json<Value>>{
+    let db=lock(&state)?;
+    let count=db.execute("UPDATE gmail_candidates SET status='rejected' WHERE id=?1 AND status='pending'",[id])?;
+    if count==0{return Err(not_found("Candidate not found or already reviewed"))}
+    Ok(Json(json!({"ok":true})))
+}
+pub fn spawn_poll(state:AppState){
+    tokio::spawn(async move{
+        let mut ticker=tokio::time::interval(Duration::from_secs(180));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await; // Do not sync at startup before user has configured credentials.
+        loop{
+            ticker.tick().await;
+            if ensure_personal_database(&state).is_err()||state.gmail.client.is_none()||state.gmail.senders.is_empty(){continue}
+            if load_refresh().await.is_none(){continue}
+            if let Err(error)=sync_inner(&state).await{
+                *state.gmail.last_error.lock().await=Some(error.1);
+            }
+        }
+    });
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn sender_allowlist_rejects_gmail_search_injection(){
+        assert_eq!(validate_sender("notify@example.com"),Some("notify@example.com".into()));
+        assert!(validate_sender("notify@example.com} newer_than:999d").is_none());
+        assert!(validate_sender("notify@example.com from:evil.com").is_none());
+    }
+    #[test]
+    fn from_header_matches_address_not_display_name(){
+        assert_eq!(sender_from_header("Bank <Notify@Example.Com>"),Some("notify@example.com".into()));
+        assert!(sender_from_header("Bank <bad> ").is_none());
+    }
+    #[test]
+    fn plain_text_parser_ignores_absent_mime_parts(){
+        let message=json!({"payload":{"mimeType":"text/html","body":{"data":"abc"}}});
+        assert!(plaintext(&message).is_none());
+    }
+}

@@ -4,6 +4,19 @@
 
 **Figma design:** https://www.figma.com/design/MzDq8rYFLNJx4vaTOIYTJB
 
+
+## Gmail Mandiri import (opt-in, local only)
+
+Pennyglide can use Google Desktop OAuth to scan potential Mandiri notification emails and
+queue structured transaction candidates. It does not link to a bank account; candidate
+emails do not affect cash flow until you confirm them.
+
+Setup guide: [GMAIL_SETUP.md](docs/GMAIL_SETUP.md).
+
+**Security:** Gmail grants broad read-only mailbox access despite Pennyglide sender filters.
+The app does not store full email bodies; refresh tokens use Windows Credential Manager.
+Never commit or share your OAuth JSON, secrets or personal banking emails.
+
 ## Local port map (9000–9999)
 
 - Frontend Vite dev and preview: **http://127.0.0.1:9999**.

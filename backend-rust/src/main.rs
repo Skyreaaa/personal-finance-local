@@ -1,5 +1,6 @@
+mod gmail;
 //! Pennyglide local-first Rust API.
-//! Runs only on loopback. This prototype does not connect to Gmail or banks.
+//! Runs on loopback; Gmail integration is opt-in and requires user OAuth consent.
 use axum::{
     extract::{Path, Query, State},
     http::{header, Method, StatusCode},
@@ -23,6 +24,7 @@ use tower_http::cors::CorsLayer;
 #[derive(Clone)]
 struct AppState {
     conn: Arc<Mutex<Connection>>,
+    gmail: gmail::GmailService,
 }
 
 type ApiResult<T> = Result<T, ApiError>;
@@ -134,6 +136,7 @@ fn breakdown(txs: &[Transaction]) -> (BTreeMap<String,i64>,BTreeMap<String,i64>)
 
 async fn health() -> Json<Value> { Json(json!({"ok":true,"mode":"local-demo","backend":"rust"})) }
 async fn dashboard(State(s):State<AppState>) -> ApiResult<Json<Value>> {
+    let gmail_status=gmail::summary(&s).await;
     let db=lock(&s)?;
     let txs=transactions(&db)?;
     let t=totals(&txs);
@@ -142,14 +145,14 @@ async fn dashboard(State(s):State<AppState>) -> ApiResult<Json<Value>> {
         Some((40.0 + (t.income.saturating_sub(t.expense).max(0) as f64 / t.income as f64).min(1.0)*65.0).round().min(100.0) as i64)
     } else { None };
     let review_count=txs.iter().filter(|t|t.needs_review!=0).count();
+    let data_mode=setting(&db,"data_mode")?.unwrap_or_else(||"demo".into());
     Ok(Json(json!({
-        "balance":money_state(&db)?,"totals":t,"score":score,
+        "data_mode":data_mode,"balance":money_state(&db)?,"totals":t,"score":score,
         "score_disclaimer":"Internal estimate, not a credit score",
         "goals":goals(&db)?,"streak_weeks":streak(&db)?,
         "review_count":review_count,"transactions":txs.iter().take(8).cloned().collect::<Vec<_>>(),
         "categories":categories,"methods":methods,
-        "sync":{"enabled":false,"mode":"demo","interval_minutes":3,
-        "message":"Gmail OAuth is not configured. No emails were accessed."}
+        "sync":gmail_status
     })))
 }
 async fn list_transactions(State(s):State<AppState>) -> ApiResult<Json<Vec<Transaction>>> {
@@ -249,14 +252,29 @@ async fn reports(State(s):State<AppState>) -> ApiResult<Json<Value>> {
 struct DemoNotification {source_id:String,subject:String,body:String,date:Option<String>}
 #[derive(Serialize)]
 struct ParsedNotification {merchant:String,amount:i64,kind:String,method:String,category:String,needs_review:bool,description:String}
+fn parse_idr_amount(raw:&str)->Option<i64>{
+    let value=raw.trim();
+    // Only unambiguous Indonesian grouped rupiah values; optional ,00 cents.
+    let whole=if let Some((prefix,decimals))=value.rsplit_once(','){
+        if decimals!="00"{return None}
+        prefix
+    }else{value};
+    let parts=whole.split('.').collect::<Vec<_>>();
+    if parts.len()>1 {
+        if parts[0].is_empty()||parts[0].len()>3||!parts[0].chars().all(|c|c.is_ascii_digit()){return None}
+        if parts[1..].iter().any(|p|p.len()!=3||!p.chars().all(|c|c.is_ascii_digit())){return None}
+    }else if !whole.chars().all(|c|c.is_ascii_digit()){return None}
+    let n=whole.replace('.',"").parse::<i64>().ok()?;
+    if !(1..=1_000_000_000_000).contains(&n){return None}
+    Some(n)
+}
 fn parse_notification(subject:&str,body:&str)->Option<ParsedNotification>{
     let joined=format!("{subject}\n{body}");
     let lower=joined.to_lowercase();
     // Demo-only conservative recognizer; do NOT treat arbitrary emails as bank transactions.
     if !(lower.contains("mandiri") && lower.contains("berhasil")) {return None}
-    let value=Regex::new(r"(?i)(?:Rp|IDR)\s*([\d.,]+)").ok()?.captures(&joined)?.get(1)?.as_str();
-    let amount=value.chars().filter(|c|c.is_ascii_digit()).collect::<String>().parse::<i64>().ok()?;
-    if amount<=0 {return None}
+    let value=Regex::new(r"(?i)(?:Rp\.?|IDR)\s*([\d.,]+)").ok()?.captures(&joined)?.get(1)?.as_str();
+    let amount=parse_idr_amount(value)?;
     let merchant=Regex::new(r"(?im)^(?:Penerima|Merchant)\s*:\s*(.+)$").ok()?
         .captures(&joined)?.get(1)?.as_str().trim().to_string();
     if merchant.len()<2{return None}
@@ -305,9 +323,31 @@ fn initialize(db:&Connection) -> rusqlite::Result<()> {
           goal_id INTEGER NOT NULL REFERENCES goals(id), amount INTEGER NOT NULL CHECK(amount>0), timestamp TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS balance_checks(id INTEGER PRIMARY KEY AUTOINCREMENT,
           balance INTEGER NOT NULL CHECK(balance>=0),timestamp TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS gmail_seen(
+          email_id TEXT PRIMARY KEY, status TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS gmail_candidates(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,email_id TEXT NOT NULL UNIQUE,
+          date TEXT NOT NULL,merchant TEXT NOT NULL,amount INTEGER NOT NULL CHECK(amount>0),
+          kind TEXT NOT NULL CHECK(kind IN ('income','expense')),method TEXT NOT NULL,
+          category TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected')));
+        CREATE INDEX IF NOT EXISTS ix_gmail_candidates_status ON gmail_candidates(status);
     "#)?;
     let initialized:Option<String>=db.query_row("SELECT value FROM settings WHERE key='initialized'",[],|r|r.get(0)).optional()?;
     if initialized.is_some() {return Ok(())}
+    // Personal databases are not seeded with fake balances, transactions, or savings goals.
+    if std::env::var("PENNYGLIDE_DATA_MODE").unwrap_or_default().eq_ignore_ascii_case("personal") {
+        db.execute_batch("BEGIN IMMEDIATE")?;
+        let setup=(||->rusqlite::Result<()> {
+            for (key,value) in [("initialized","true"),("account_balance","0"),("data_mode","personal")] {
+                db.execute("INSERT INTO settings(key,value) VALUES(?1,?2)",params![key,value])?;
+            }
+            Ok(())
+        })();
+        return match setup {
+            Ok(())=>db.execute_batch("COMMIT"),
+            Err(err)=>{let _=db.execute_batch("ROLLBACK");Err(err)},
+        };
+    }
     db.execute_batch("BEGIN IMMEDIATE")?;
     let setup=(||->rusqlite::Result<()>{
         for (k,v) in [("initialized","true"),("account_balance","7850000"),
@@ -345,12 +385,15 @@ fn initialize(db:&Connection) -> rusqlite::Result<()> {
 }
 #[tokio::main]
 async fn main() -> Result<(),Box<dyn std::error::Error>> {
+    // Local-only .env settings are not tracked by Git.
+    dotenvy::dotenv().ok();
     let path=std::env::var("PENNYGLIDE_DB_PATH")
         .map(PathBuf::from).unwrap_or_else(|_|PathBuf::from("data/pennyglide.sqlite3"));
     if let Some(parent)=path.parent(){std::fs::create_dir_all(parent)?;}
     let connection=Connection::open(path)?;
     initialize(&connection)?;
-    let state=AppState{conn:Arc::new(Mutex::new(connection))};
+    let state=AppState{conn:Arc::new(Mutex::new(connection)),gmail:gmail::GmailService::new()?};
+    gmail::spawn_poll(state.clone());
     let cors=CorsLayer::new()
         .allow_origin(["http://127.0.0.1:9999".parse::<axum::http::HeaderValue>()?, "http://localhost:9999".parse::<axum::http::HeaderValue>()?])
         .allow_methods([Method::GET,Method::POST,Method::PATCH])
@@ -366,6 +409,14 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         .route("/api/simulator",get(simulator))
         .route("/api/reports",get(reports))
         .route("/api/notifications/demo",post(demo_notification))
+        .route("/api/gmail/status",get(gmail::status))
+        .route("/api/gmail/connect",post(gmail::connect))
+        .route("/api/gmail/callback",get(gmail::callback))
+        .route("/api/gmail/disconnect",post(gmail::disconnect))
+        .route("/api/gmail/sync",post(gmail::sync))
+        .route("/api/gmail/candidates",get(gmail::candidates))
+        .route("/api/gmail/candidates/{id}/approve",post(gmail::approve))
+        .route("/api/gmail/candidates/{id}/reject",post(gmail::reject))
         .layer(cors).with_state(state);
     let addr=SocketAddr::from(([127,0,0,1],9998));
     let listener=tokio::net::TcpListener::bind(addr).await?;
@@ -380,6 +431,22 @@ mod tests {
     fn purchase_projection_handles_zero_surplus(){assert_eq!(months_needed(1200,0),None);assert_eq!(months_needed(1200,400),Some(3));assert_eq!(months_needed(0,0),Some(0));}
     #[test]
     fn conservative_parser_requires_mandiri_and_success(){assert!(parse_notification("Newsletter","Rp 50.000").is_none());assert!(parse_notification("Mandiri info","Penerima: A\\nRp 10.000").is_none());}
+    #[test]
+    fn rupiah_parser_rejects_ambiguous_amounts(){
+        assert_eq!(parse_idr_amount("42.000"),Some(42_000));
+        assert_eq!(parse_idr_amount("42.000,00"),Some(42_000));
+        assert_eq!(parse_idr_amount("42000"),Some(42_000));
+        assert_eq!(parse_idr_amount("42,500"),None);
+        assert_eq!(parse_idr_amount("42.00"),None);
+        assert_eq!(parse_idr_amount("4.200.000,50"),None);
+    }
+    #[test]
+    fn gmail_staging_tables_exist_without_external_authorization(){
+        let db=Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        let count:i64=db.query_row("SELECT COUNT(*) FROM gmail_candidates",[],|r|r.get(0)).unwrap();
+        assert_eq!(count,0);
+    }
     #[test]
     fn money_state_never_counts_same_reserved_money_twice(){let db=Connection::open_in_memory().unwrap();initialize(&db).unwrap();let s=money_state(&db).unwrap();assert_eq!(s.bank_balance,7_850_000);assert_eq!(s.reserved,1_850_000);assert_eq!(s.available,6_000_000);}
 }
