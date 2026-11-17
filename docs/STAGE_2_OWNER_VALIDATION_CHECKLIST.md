@@ -25,6 +25,81 @@ performed on the user's Windows device or authorized Gmail account.
 - No publication, app signing or real Gmail consent is necessary for
   the synthetic proof of concept.
 
+## P. Asset-price API key and licensed IDX EOD — all PENDING
+
+This is the entry point for returning to the postponed Windows work.
+Pennyglide's existing backend implements daily end-of-day closing
+prices only, not real-time quotes. Exact backend source:
+backend-rust/src/investment_market.rs; policy:
+docs/INVESTMENTS_MARKET_DATA.md.
+
+- [ ] P1. Open the vendor account dashboard at
+      https://dashboard.api.co.id/profile/credentials . Obtain the
+      account's private API key. Do NOT paste the key into ChatGPT,
+      a screenshot, logs, source code, SQLite, or GitHub.
+- [ ] P2. Confirm the vendor's written rights for the exact personal
+      use: display, cached historical close, portfolio valuation,
+      and Excel export. A free/working API key does NOT alone
+      authorize these uses or establish IDX redistribution rights.
+      If unsure, leave EOD disabled and keep manual prices.
+- [ ] P3. On an authorized Windows terminal, after selecting the
+      existing application branch and safely saving any local edits:
+
+          git switch feat/pennyglide-gmail-oauth
+          cd backend-rust
+
+      In the SAME PowerShell process that will run cargo run,
+      enter the key invisibly, not in PowerShell command history:
+
+          $secret = Read-Host 'api.co.id private API key' -AsSecureString
+          $env:PENNYGLIDE_EOD_API_CO_ID_KEY = [System.Net.NetworkCredential]::new('', $secret).Password
+          Remove-Variable secret
+          $env:PENNYGLIDE_EOD_AUTO_REFRESH = 'false'
+
+      Set the following ONLY IF P2 is confirmed and permitted:
+
+          $env:PENNYGLIDE_EOD_LICENSE_CONFIRMED = 'true'
+
+      Otherwise leave it 'false' or unset. Restart the Rust backend
+      with cargo run in the SAME PowerShell session. Environment
+      variables are process-scoped; restarting the terminal removes
+      them. Never persist secrets in the repository or frontend.
+- [ ] P4. In a separate terminal start the frontend with the existing
+      locked pnpm dependencies and dev script. Open
+      http://127.0.0.1:9999 . Choose a personal test workspace,
+      enable Investments under Workspace modules, then select a
+      supported broker/held ticker using SANITIZED test data.
+      Expected: Investments defaults OFF until explicitly enabled;
+      when there is no key/rights the EOD status stays manual-only.
+- [ ] P5. With vendor entitlement confirmed, first test only an
+      on-demand EOD refresh for an existing held IDX ticker.
+      Expected: status indicates provider configured, and a response
+      passes the app's strict daily-close schema validation. Verify
+      ticker, date, integer IDR closing price and EOD source label
+      against the vendor's own documentation. Unsupported schema,
+      stale data, missing entitlement, or rate limits MUST NOT
+      overwrite a manual quote or any trade.
+- [ ] P6. Only after P5 passes, choose whether to turn on
+      PENNYGLIDE_EOD_AUTO_REFRESH=true in the backend's local
+      environment and restart Rust. Expected: scheduled polling
+      occurs only on weekdays 07:00–22:00 WIB, never more than
+      twice per ticker/day, subject to a 60-minute cooldown and
+      400-request monthly global cap. It catches up after device
+      restart, uses the most recent completed session, never
+      incorrectly claims real-time quotes, and stops if Investments
+      is switched OFF.
+- [ ] P7. Verify no key appears in frontend network payloads or
+      JS assets, backups, Excel exports, screenshots or logs. If a
+      key is exposed, revoke/rotate it in the vendor dashboard.
+- [ ] P8. Capture redacted test evidence, quota cost and vendor terms
+      status. If vendor rights cannot be confirmed, record BLOCKED
+      and keep manual prices. Avoid paying for higher subscription
+      tiers solely to make a non-critical alpha feature test pass.
+
+Device connection status at planning time: Windows desktop agent
+returned HTTP 429, so P1–P8 have NOT been performed. The assistant
+has inspected source and official vendor documentation only.
+
 ## A. Windows native Tauri prerequisites — all PENDING
 
 - [ ] A1. In Windows 11, verify Rust stable MSVC, Windows C++ Build
@@ -205,6 +280,7 @@ sandbox scripts below have been run, but Rust compilation has NOT.
 
 | ID | Status | Date | Evidence (redacted) | Notes or blocker |
 | --- | --- | --- | --- | --- |
+| P1–P8 | PENDING | — | — | EOD key, rights, on-demand refresh, auto catch-up |
 | A1–A5 | PENDING | — | — | Windows toolchain and native run |
 | B1–B8 | PENDING | — | — | Tauri actual IPC, fixture, ACL |
 | C1–C8 | PENDING | — | — | Main application on Windows |
