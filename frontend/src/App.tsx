@@ -19,6 +19,7 @@ const gmailDiagnosticLabels: Record<string, string> = {
   unsupported_format: 'Notification type not yet supported',
   unsupported_payment_format: 'Payment notice without recognized QRIS details',
   unsupported_transfer_format: 'Transfer notice format not recognized',
+  unsupported_income_format: 'Incoming credit format not recognized',
   missing_merchant: 'Recipient or merchant field not found',
   invalid_merchant: 'Recipient contains an unsafe identifier',
   missing_amount: 'Transaction amount missing or ambiguous',
@@ -124,6 +125,7 @@ export default function App() {
   const [goalTarget, setGoalTarget] = useState('');
   const [reconcile, setReconcile] = useState(false);
   const [bankBalance, setBankBalance] = useState('');
+  const [balanceMode, setBalanceMode] = useState<'opening' | 'current'>('current');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(true);
@@ -205,6 +207,12 @@ export default function App() {
     catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }
   }
+  function openBalanceDialog() {
+    setBalanceMode('current');
+    // Require an actual entry rather than silently accepting the model estimate.
+    setBankBalance('');
+    setReconcile(true);
+  }
   const totals = data?.totals ?? { income: 0, expense: 0 };
   const available = data?.balance.available ?? 0;
   const reviewed = useMemo(() => tx.filter(t => t.needs_review), [tx]);
@@ -252,11 +260,12 @@ export default function App() {
       window.location.assign(response.authorization_url);
     } catch (e) {setError((e as Error).message);setGmailBusy(false);}
   }
-  async function gmailSync(reprocessWeek = false) {
+  async function gmailSync(reprocessWindow: 0 | 7 | 30 = 0) {
     if (gmailBusy) return;
     setGmailBusy(true);setError('');
     try {
-      const result = reprocessWeek ? await api.gmailReprocessWeek() : await api.gmailSync();
+      const result = reprocessWindow === 30 ? await api.gmailReprocessMonth() :
+        reprocessWindow === 7 ? await api.gmailReprocessWeek() : await api.gmailSync();
       setGmailScanSummary(result);
       await refreshGmail();
       setNotice('Gmail: ' + result.scanned + ' scanned, ' + (result.reprocessed ?? 0) +
@@ -305,7 +314,7 @@ export default function App() {
     <div className="app-main">
       <header className={'top-bar ' + (page === 'Transactions' ? 'activity-header' : '')}>
         <div className="headlines"><div className="eyebrow-mobile">{dateLabel} · {personalMode ? "PERSONAL" : "DEMO"}</div><h1>{page === 'Dashboard' ? <><span className="desktop-only-title">Overview</span><span className="mobile-only-title">Your money.</span></> : page === 'Transactions' ? <><span className="desktop-only-title">Transactions</span><span className="mobile-only-title">Activity</span></> : page === 'Goals' ? 'Savings goals' : page === 'Simulator' ? 'Before you buy' : page}</h1><p>{page === 'Dashboard' ? 'Your money, prioritized.' : page === 'Transactions' ? (gmailConnected ? 'Review imported transactions · check every suggestion' : 'Review demo transactions · Gmail import not connected') : page === 'Simulator' ? 'A better buying decision starts with a plan.' : page === 'Goals' ? 'Make room for the things that matter.' : 'Financial clarity, without a spreadsheet.'}</p></div>
-        <div className="header-actions">{themeButton}<Pill tone="blue">{dateLabel} · {personalMode ? "PERSONAL" : "DEMO"}</Pill><button className="header-sync" onClick={() => setDrawer('sync')}><RefreshCw size={15} /> <span>Data status</span></button><div className="mobile-menu"><button className="icon-button" onClick={() => setMenuOpen(!menuOpen)} aria-label="More pages"><Menu size={21} /></button>{menuOpen && <div className="mobile-pop"><button onClick={() => changePage('Reports')}>Reports</button><button onClick={() => setReconcile(true)}>Reconcile balance</button></div>}</div></div>
+        <div className="header-actions">{themeButton}<Pill tone="blue">{dateLabel} · {personalMode ? "PERSONAL" : "DEMO"}</Pill><button className="header-sync" onClick={() => setDrawer('sync')}><RefreshCw size={15} /> <span>Data status</span></button><div className="mobile-menu"><button className="icon-button" onClick={() => setMenuOpen(!menuOpen)} aria-label="More pages"><Menu size={21} /></button>{menuOpen && <div className="mobile-pop"><button onClick={() => changePage('Reports')}>Reports</button><button onClick={openBalanceDialog}>Reconcile balance</button></div>}</div></div>
       </header>
       {error && <div role="alert" className="error-banner"><strong>Action needed:</strong> {error}<button onClick={() => setError('')} aria-label="Dismiss error"><X size={18}/></button></div>}
       {notice && <div role="status" className="notice"><Check size={16} />{notice}</div>}
@@ -317,8 +326,11 @@ export default function App() {
                 <div className="hero-main">
                   <div className="kicker">AVAILABLE TO SPEND</div>
                   <div className="hero-number">{currency(available)}</div>
-                  <p>Recorded balance − virtual allocations</p>
-                  <span className="hero-status">● &nbsp;{personalMode ? 'Personal records · balance manually verified only' : 'Demo only · no bank link'}</span>
+                  <p>{personalMode ? (data.balance.balance_mode === 'opening' ?
+                    'Opening balance + recorded cash flow − goal reserves' :
+                    'Latest balance check + newer cash flow − goal reserves') :
+                    'Recorded balance − virtual allocations'}</p>
+                  <span className="hero-status">● &nbsp;{personalMode ? 'Estimated from recorded transactions · not a live bank balance' : 'Demo only · no bank link'}</span>
                 </div>
                 <div className="hero-breakdown" aria-label="Recorded balance and allocations">
                   <span>LAST RECORDED</span><strong>{currency(data.balance.bank_balance)}</strong>
@@ -330,7 +342,7 @@ export default function App() {
               <div className="kicker">RESERVED FOR GOALS</div>
               <div className="kpi-number">{currency(data.balance.reserved)}</div>
               <p>Virtual reservations · {personalMode ? 'personal' : 'demo'}</p>
-              <Progress value={data.balance.bank_balance > 0 ? data.balance.reserved / data.balance.bank_balance * 100 : 0}/>
+              <Progress value={data.balance.estimated_balance > 0 ? data.balance.reserved / data.balance.estimated_balance * 100 : 0}/>
             </button>
             <button className="card score-card texture-rings reveal" style={{ '--order': 2 } as CSSProperties} onClick={() => setDrawer('score')}>
               <div className="kicker">FINANCIAL WELLNESS</div>
@@ -473,8 +485,9 @@ export default function App() {
           <div className="section-head"><h2>Explore scenarios</h2><p>Illustrative projections, not guarantees</p></div><div className="scenario-grid">{sim?.scenarios.map((s: Scenario, i: number) => <div key={s.label} className={`card scenario-card texture-${i === 1 ? 'stack' : 'none'} reveal ${i === 1 ? 'selected' : ''}`} style={{ '--order': i + 2 } as CSSProperties}><div className="kicker">{s.label}</div><strong>{s.months === null ? 'Not feasible yet' : `${s.months} months`}</strong><span>{currency(s.monthly)} / month</span>{i === 1 && <Pill tone="lime">Balanced scenario</Pill>}</div>)}</div><p className="footnote">The simulator does not withdraw money, guarantee returns, or independently verify your bank balance.</p><button className="primary" onClick={() => { changePage('Goals'); setCreateGoal(true); setGoalTarget(price); }}>Turn into savings goal <ArrowRight size={17} /></button>
         </>}
         {page === 'Goals' && <>
-          <section className="card goal-banner texture-contour reveal"><div><small>BANK BALANCE LAST CHECKED</small><strong>{currency(data.balance.bank_balance)}</strong></div><div><small>RESERVED FOR GOALS</small><strong>{currency(data.balance.reserved)}</strong></div><div><small>AVAILABLE TO SPEND</small><strong>{currency(data.balance.available)}</strong></div><button className="banner-action" onClick={() => { setBankBalance(String(data.balance.bank_balance)); setReconcile(true); }}>Reconcile balance <ChevronRight size={17}/></button></section>
-          {data.balance.unfunded > 0 && <div className="warning-banner">Allocations exceed the latest bank balance by {currency(data.balance.unfunded)}. Review your goals before adding more.</div>}
+          <section className="card goal-banner texture-contour reveal"><div><small>BANK BALANCE LAST CHECKED</small><strong>{currency(data.balance.bank_balance)}</strong></div><div><small>RESERVED FOR GOALS</small><strong>{currency(data.balance.reserved)}</strong></div><div><small>AVAILABLE TO SPEND</small><strong>{currency(data.balance.available)}</strong></div><button className="banner-action" onClick={openBalanceDialog}>Reconcile balance <ChevronRight size={17}/></button></section>
+          {personalMode && data.balance.estimated_balance < 0 && <div className="warning-banner">Recorded expenses exceed your baseline and recorded income by {currency(-data.balance.estimated_balance)}. Verify the opening balance and imported transactions.</div>}
+          {data.balance.unfunded > 0 && <div className="warning-banner">Goal allocations exceed the estimated balance by {currency(data.balance.unfunded)}. Review your virtual reservations.</div>}
           <div className="section-head"><div><h2>Your savings envelopes</h2><p>Money stays in your bank account; these are virtual reservations.</p></div><button className="secondary" onClick={() => setCreateGoal(true)}><Plus size={17}/> New goal</button></div>
           <div className="goal-grid">{data.goals.map((g, i) => <section className={`card goal-card texture-${i % 2 === 0 ? 'contour' : 'rings'} reveal`} key={g.id} style={{ '--order': i + 1 } as CSSProperties}><div className="goal-title"><h2>{g.name}</h2><Pill tone="green">ACTIVE</Pill></div><strong>{currency(g.funded)} <span>/ {currency(g.target)}</span></strong><Progress value={g.progress}/><p>{g.progress}% funded · {currency(g.allocated)} allocated</p><button className="primary" onClick={() => { setAllocateTo(g); setAllocAmount('100000'); }}><Plus size={17}/> Allocate money</button></section>)}</div>
           <section className="card savings-streak texture-ticks reveal" style={{ '--order': 3 } as CSSProperties}><div><h2>Weekly saving streak</h2><strong>{data.streak_weeks} consecutive weeks</strong><p>Only actual recorded allocations count toward your streak. No fabricated demo history.</p></div><div className="week-boxes">{'MTWTFSS'.split('').map((d, i) => <span className={i < Math.min(data.streak_weeks, 7) ? 'filled' : ''} key={i}>{d}</span>)}</div></section>
@@ -488,7 +501,7 @@ export default function App() {
     </div>
 
     {drawer !== 'none' && data && <div className="backdrop" onClick={() => setDrawer('none')}><section className="detail-drawer" role="dialog" aria-modal="true" aria-label="Finance details" onClick={e => e.stopPropagation()}><button className="close-button" onClick={() => setDrawer('none')} aria-label="Close details"><X size={20}/></button><div className="kicker">PENNYGLIDE / DETAILS</div><h2>{drawer === 'balance' ? 'Available to spend' : drawer === 'reserved' ? 'Reserved savings' : drawer === 'score' ? 'Financial wellness' : drawer === 'sync' ? 'Data sources' : drawer === 'cashflow' ? 'Income and expenses' : drawer === 'categories' ? 'Category breakdown' : 'Saving streak'}</h2>
-      {drawer === 'balance' && <><div className="drawer-value">{currency(available)}</div><p>Recorded balance minus virtual goal allocations. This is not a verified live bank balance.</p><DetailRow label="Bank balance" value={currency(data.balance.bank_balance)} /><DetailRow label="Allocated" value={currency(data.balance.reserved)} /><DetailRow label="Last manually verified" value={data.balance.last_verified || 'Unverified'} /><button className="primary" onClick={() => { setDrawer('none'); setBankBalance(String(data.balance.bank_balance)); setReconcile(true); }}>Reconcile actual balance</button></>}
+      {drawer === 'balance' && <><div className="drawer-value">{currency(available)}</div><p>Calculated from the recorded baseline and transactions, minus virtual goal reservations. This is not a live bank balance.</p><DetailRow label={data.balance.balance_mode === 'opening' ? 'Opening balance' : 'Last recorded balance'} value={currency(data.balance.bank_balance)} /><DetailRow label="Net recorded cash flow since baseline" value={currency(data.balance.net_change)} /><DetailRow label="Estimated balance before goals" value={currency(data.balance.estimated_balance)} /><DetailRow label="Allocated" value={currency(data.balance.reserved)} /><DetailRow label="Last manually entered" value={data.balance.last_verified || 'Unverified'} /><button className="primary" onClick={() => { setDrawer('none'); openBalanceDialog(); }}>Reconcile actual balance</button></>}
       {drawer === 'reserved' && <><div className="drawer-value">{currency(data.balance.reserved)}</div><p>Virtual goals reserve money within your existing balance, without transferring it.</p>{data.goals.map(g => <DetailRow key={g.id} label={g.name} value={currency(g.allocated)}/>)}<button className="primary" onClick={() => changePage('Goals')}>View goals</button></>}
       {drawer === 'score' && <><div className="drawer-value">{data.score ?? '—'} / 100</div><p>{data.score_disclaimer}. The first-version score uses the recorded surplus-to-income ratio. It is not financial advice or an official rating.</p><DetailRow label="Income" value={currency(totals.income)} /><DetailRow label="Expenses" value={currency(totals.expense)} /></>}
       {drawer === 'sync' && <div className="gmail-drawer">
@@ -505,7 +518,8 @@ export default function App() {
         {gmailStatus?.connected && <>
           <div className="gmail-actions">
             <button className="primary" disabled={gmailBusy || !gmailStatus.senders_configured || !gmailStatus.personal_mode} onClick={() => void gmailSync()}>Scan Gmail now <RefreshCw size={16}/></button>
-            <button className="secondary" disabled={gmailBusy || !gmailStatus.senders_configured || !gmailStatus.personal_mode} onClick={() => void gmailSync(true)}>Reprocess last 7 days</button>
+            <button className="secondary" disabled={gmailBusy || !gmailStatus.senders_configured || !gmailStatus.personal_mode} onClick={() => void gmailSync(7)}>Reprocess last 7 days</button>
+            <button className="secondary" disabled={gmailBusy || !gmailStatus.senders_configured || !gmailStatus.personal_mode} onClick={() => void gmailSync(30)}>Reprocess last 30 days</button>
             <button className="secondary" disabled={gmailBusy} onClick={() => void gmailDisconnect()}>Disconnect Gmail</button>
           </div>
           {!gmailStatus.senders_configured && <p className="gmail-help">Add the actual bank sender address(es) to PENNYGLIDE_GMAIL_SENDERS in backend-rust/.env and restart Rust. Never guess a sender domain.</p>}
@@ -554,7 +568,24 @@ export default function App() {
     {review && <Modal title="Review transaction" onClose={() => setReview(null)}><div className="modal-highlight"><strong>{review.merchant}</strong><span>{review.method} · {review.date}</span><h2>−{currency(review.amount)}</h2></div><label>Category<select value={category} onChange={e => setCategory(e.target.value)}><option value="" disabled>Select a category</option>{categoryOptions.map(c => <option key={c}>{c}</option>)}</select></label><label className="checkbox-row"><input type="checkbox" checked={remember} onChange={e => setRemember(e.target.checked)}/> Remember this recipient for future transactions</label><p className="form-note">A recipient can represent more than one purpose. You can edit this rule later.</p><button disabled={busy || !category} className="primary wide" onClick={() => void perform(() => api.correctCategory(review.id, category, remember), remember ? 'Category and merchant rule saved.' : 'Category saved for this transaction.', () => setReview(null))}>Save category <Check size={16}/></button></Modal>}
     {allocateTo && <Modal title={`Allocate to ${allocateTo.name}`} onClose={() => setAllocateTo(null)}><div className="modal-highlight"><span>Available to spend</span><h2>{currency(available)}</h2><small>Allocation is virtual. Your bank balance remains unchanged.</small></div><label>Allocation amount (IDR)<input type="number" min="1" max={available} value={allocAmount} onChange={e => setAllocAmount(e.target.value)} /></label><p className="form-note">After allocation: {currency(Math.max(0, available - Number(allocAmount || 0)))} available.</p><button disabled={busy || Number(allocAmount) <= 0 || Number(allocAmount) > available} className="primary wide" onClick={() => void perform(() => api.allocate(allocateTo.id, Number(allocAmount)), 'Virtual goal allocation recorded.', () => setAllocateTo(null))}>Confirm allocation <ArrowRight size={16}/></button></Modal>}
     {createGoal && <Modal title="Create a savings goal" onClose={() => setCreateGoal(false)}><label>Goal name<input value={goalName} placeholder="e.g. New camera" onChange={e => setGoalName(e.target.value)}/></label><label>Target amount (IDR)<input type="number" min="1" value={goalTarget} onChange={e => setGoalTarget(e.target.value)}/></label><p className="form-note">Creating a goal doesn't move money from your bank.</p><button disabled={busy || goalName.trim().length < 2 || Number(goalTarget) <= 0} className="primary wide" onClick={() => void perform(() => api.createGoal(goalName, Number(goalTarget)), 'New goal created.', () => { setCreateGoal(false); setGoalName(''); })}>Create goal</button></Modal>}
-    {reconcile && <Modal title="Reconcile bank balance" onClose={() => setReconcile(false)}><p>Check your actual balance in Livin' by Mandiri, then enter it here. Pennyglide does not connect to your bank account.</p><label>Current bank balance (IDR)<input type="number" min="0" value={bankBalance} onChange={e => setBankBalance(e.target.value)}/></label><button disabled={busy || bankBalance.trim() === '' || Number(bankBalance) < 0} className="primary wide" onClick={() => void perform(() => api.reconcile(Number(bankBalance)), 'Balance saved from your manual entry. Virtual goal coverage updated.', () => setReconcile(false))}>Save verified balance <Check size={16}/></button></Modal>}
+    {reconcile && <Modal title="Update balance baseline" onClose={() => setReconcile(false)}>
+      <p>Choose whether this is an opening balance before recorded transactions, or a current bank balance already reflecting earlier transactions. Pennyglide does not connect to your bank account.</p>
+      <label>Balance type
+        <select value={balanceMode} onChange={e => setBalanceMode(e.target.value as 'opening' | 'current')}>
+          <option value="current">Current bank balance (reconcile)</option>
+          <option value="opening">Opening balance (before recorded transactions)</option>
+        </select>
+      </label>
+      <p className="form-note">{balanceMode === 'opening'
+        ? 'Adds all recorded income and subtracts all recorded expenses from this starting amount.'
+        : 'Sets a fresh current-balance checkpoint. Older dated transactions are not subtracted again; same-day backfills may need another bank check.'}</p>
+      <label>Amount (IDR)<input type="number" min="0" value={bankBalance} onChange={e => setBankBalance(e.target.value)}/></label>
+      <button disabled={busy || bankBalance.trim() === '' || !Number.isInteger(Number(bankBalance)) || Number(bankBalance) < 0 || Number(bankBalance) > 1_000_000_000_000} className="primary wide" onClick={() => void perform(
+        () => api.reconcile(Number(bankBalance),balanceMode),
+        'Balance baseline saved. Available to spend recalculated from recorded transactions.',
+        () => setReconcile(false)
+      )}>Save balance baseline <Check size={16}/></button>
+    </Modal>}
   </div>;
 }
 

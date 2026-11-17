@@ -94,6 +94,7 @@ pub enum ParseIssue {
     UnsupportedFormat,
     UnsupportedPaymentFormat,
     UnsupportedTransferFormat,
+    UnsupportedIncomeFormat,
     MissingMerchant,
     InvalidMerchant,
     MissingAmount,
@@ -105,6 +106,7 @@ impl ParseIssue {
             Self::UnsupportedFormat=>"unsupported_format",
             Self::UnsupportedPaymentFormat=>"unsupported_payment_format",
             Self::UnsupportedTransferFormat=>"unsupported_transfer_format",
+            Self::UnsupportedIncomeFormat=>"unsupported_income_format",
             Self::MissingMerchant=>"missing_merchant",
             Self::InvalidMerchant=>"invalid_merchant",
             Self::MissingAmount=>"missing_amount",
@@ -113,7 +115,7 @@ impl ParseIssue {
     pub fn priority(self)->u8 {
         match self {
             Self::UnsupportedStatus=>1,
-            Self::UnsupportedFormat|Self::UnsupportedPaymentFormat|Self::UnsupportedTransferFormat=>2,
+            Self::UnsupportedFormat|Self::UnsupportedPaymentFormat|Self::UnsupportedTransferFormat|Self::UnsupportedIncomeFormat=>2,
             Self::MissingMerchant=>3,
             Self::InvalidMerchant=>4,
             Self::MissingAmount=>5,
@@ -128,21 +130,34 @@ pub fn parse_mandiri_diagnosed(subject:&str,text:&str)->Result<(ParsedNotificati
     let lower=normalized.to_lowercase();
     // Trust is established separately by the verified From-address allowlist.
     // Marketing notices or transfers with ambiguous status must not enter the ledger.
-    if !subj.contains("berhasil") && !lower.contains("pembayaran berhasil"){return Err(ParseIssue::UnsupportedStatus)}
+    // Recognize incoming money only when the notice *explicitly* describes an
+    // inbound credit and confirms success/receipt. Generic transfers are debits.
+    let incoming_subject=["dana masuk","transfer masuk","uang masuk","transfer diterima",
+        "penerimaan dana","dana diterima","kredit masuk"]
+        .iter().any(|word|subj.contains(word));
+    let success=subj.contains("berhasil")||subj.contains("diterima")||
+        (incoming_subject&&(lower.contains("berhasil")||lower.contains("telah diterima")));
+    if !success {return Err(ParseIssue::UnsupportedStatus)}
     let qris=(subj.contains("pembayaran") && (lower.contains("dengan qr")||lower.contains("qris")))
         ||subj.contains("qris");
-    let transfer=subj.contains("transfer") && (subj.contains("berhasil")||lower.contains("berhasil"));
-    if !qris&&!transfer {
+    let transfer=!incoming_subject && subj.contains("transfer") && success;
+    if !qris&&!transfer&&!incoming_subject {
         return Err(if subj.contains("pembayaran"){
             ParseIssue::UnsupportedPaymentFormat
         }else if subj.contains("transfer"){
             ParseIssue::UnsupportedTransferFormat
+        }else if subj.contains("masuk") || subj.contains("diterima") || subj.contains("penerimaan"){
+            ParseIssue::UnsupportedIncomeFormat
         }else{
             ParseIssue::UnsupportedFormat
         })
     }
-    let merchant=field(&lines,&["Nama Penerima","Penerima","Nama Merchant","Merchant","Tujuan Transfer"])
-        .ok_or(ParseIssue::MissingMerchant)?;
+    let merchant=if incoming_subject {
+        field(&lines,&["Nama Pengirim","Pengirim","Nama Penyetor",
+            "Sumber Dana","Asal Dana","Asal Transfer"])
+    }else{
+        field(&lines,&["Nama Penerima","Penerima","Nama Merchant","Merchant","Tujuan Transfer"])
+    }.ok_or(ParseIssue::MissingMerchant)?;
     let merchant=merchant.trim();
     if !(2..=130).contains(&merchant.chars().count()) ||
         merchant.chars().all(|c|c.is_ascii_digit()) ||
@@ -150,16 +165,21 @@ pub fn parse_mandiri_diagnosed(subject:&str,text:&str)->Result<(ParsedNotificati
         Regex::new(r"[0-9]{8,}").map_err(|_|ParseIssue::InvalidMerchant)?.is_match(merchant){
         return Err(ParseIssue::InvalidMerchant)
     }
-    let amount_text=field(&lines,&["Nominal Transaksi","Nominal Transfer","Jumlah Transfer",
-        "Jumlah Pembayaran","Total Pembayaran","Nominal","Jumlah"])
-        .ok_or(ParseIssue::MissingAmount)?;
+    let amount_text=if incoming_subject {
+        field(&lines,&["Nominal Dana Masuk","Jumlah Diterima","Nominal Diterima",
+            "Total Diterima","Jumlah Penerimaan","Nominal Transaksi",
+            "Nominal Transfer","Jumlah Transfer","Nominal","Jumlah"])
+    }else{
+        field(&lines,&["Nominal Transaksi","Nominal Transfer","Jumlah Transfer",
+            "Jumlah Pembayaran","Total Pembayaran","Nominal","Jumlah"])
+    }.ok_or(ParseIssue::MissingAmount)?;
     let amount=numeric_rupiah(&amount_text).ok_or(ParseIssue::MissingAmount)?;
     let date=field(&lines,&["Tanggal Transaksi","Tanggal"]).and_then(|text|{
         ["%d %b %Y","%d %B %Y","%d-%m-%Y","%Y-%m-%d"]
             .iter().find_map(|fmt|NaiveDate::parse_from_str(text.trim(),fmt).ok())
             .map(|d|d.to_string())
     });
-    let incoming=subj.contains("dana masuk")||subj.contains("transfer masuk");
+    let incoming=incoming_subject;
     let category=if incoming{"Income"}
         else if merchant.to_lowercase().contains("parkir"){"Parking"}
         else {"Uncategorized"};
@@ -237,6 +257,34 @@ mod tests{
         assert!(p.needs_review);
         assert_eq!(date.as_deref(),Some("2026-11-12"));
         assert!(!p.description.contains("ANONYMIZED"));
+    }
+    #[test]
+    fn incoming_transfer_received_from_named_sender_is_income(){
+        let email="Dana telah diterima\nNama Pengirim\nPT SUMBER CONTOH\n            Jumlah Diterima\nRp 850.000,00\nTanggal\n14 Nov 2026";
+        let (p,date)=parse_mandiri("Transfer Masuk Berhasil",email).unwrap();
+        assert_eq!(p.kind,"income");
+        assert_eq!(p.method,"Transfer");
+        assert_eq!(p.category,"Income");
+        assert_eq!(p.amount,850_000);
+        assert_eq!(p.merchant,"PT SUMBER CONTOH");
+        assert_eq!(date.as_deref(),Some("2026-11-14"));
+        assert!(p.needs_review);
+    }
+    #[test]
+    fn incoming_without_explicit_sender_or_success_is_not_imported(){
+        let message="Penerima\nNAMA PENERIMA\nJumlah Diterima\nRp 850.000,00";
+        assert_eq!(parse_mandiri_diagnosed("Transfer Masuk Berhasil",message).err(),
+            Some(ParseIssue::MissingMerchant));
+        assert_eq!(parse_mandiri_diagnosed("Transfer Masuk Gagal",
+            "Pengirim\nNAMA UJI\nJumlah Diterima\nRp 850.000,00").err(),
+            Some(ParseIssue::UnsupportedStatus));
+    }
+    #[test]
+    fn outgoing_transfer_remains_expense_when_successful(){
+        let text="Penerima\nTOKO UJI\nNominal Transfer\nRp 120.000,00";
+        let (p,_)=parse_mandiri("Transfer BI Fast Berhasil",text).unwrap();
+        assert_eq!(p.kind,"expense");
+        assert_eq!(p.amount,120_000);
     }
     #[test]
     fn plain_text_separate_labels_parse_transfer(){

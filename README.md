@@ -71,7 +71,7 @@ Validation: this Rust OAuth callback/client-loader change passed 10 Cargo unit t
 - Dashboard cards are clickable, with detail drawers. Tabs have page/card entrance transitions and respect `prefers-reduced-motion`.
 - Transaction ledger: method (QRIS/Transfer/Debit) separate from spending category, editable category, and merchant rules learned from corrections.
 - Savings goals with **virtual allocation**. Allocation does not affect your actual bank account or recorded balance; it reduces money available to spend in the app. Duplicate allocations are recorded as separate events.
-- Balance reconciliation: update the last checked bank balance manually and flag uncovered goal allocations.
+- Balance baseline: opening balance plus recorded income minus expenses, with virtual goal allocations removed from spendable money. Manual current-balance reconciliation resets the checkpoint to avoid double-counting historical transactions.
 - Purchase simulator: conservative/realistic/optimistic projections based on locally recorded income/expenses.
 - Reports, internal financial wellness estimate (not a credit score), and real streak count based on recorded goal allocations.
 - Conservative **local sample-notification parser** and deduplication API, for testing using fictional email strings.

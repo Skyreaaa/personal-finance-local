@@ -1,4 +1,4 @@
-import type { Dashboard, GmailCandidate, GmailStatus, GmailSyncSummary, Goal, Report, Simulation, Transaction } from './types';
+import type { Dashboard, GmailCandidate, GmailStatus, GmailSyncSummary, Goal, MoneyState, Report, Simulation, Transaction } from './types';
 
 export async function request<T>(endpoint: string, init?: RequestInit): Promise<T> {
   let response: Response;
@@ -22,6 +22,7 @@ export const api = {
   gmailDisconnect: () => request<{ ok: boolean }>('/gmail/disconnect', { method: 'POST' }),
   gmailSync: () => request<GmailSyncSummary>('/gmail/sync', { method: 'POST' }),
   gmailReprocessWeek: () => request<GmailSyncSummary>('/gmail/sync?days=7&reprocess=true', { method: 'POST' }),
+  gmailReprocessMonth: () => request<GmailSyncSummary>('/gmail/sync?days=30&reprocess=true', { method: 'POST' }),
   gmailCandidates: () => request<GmailCandidate[]>('/gmail/candidates'),
   gmailApprove: (id: number, category: string) => request<{ ok: boolean }>('/gmail/candidates/' + id + '/approve', { method: 'POST', body: JSON.stringify({ category }) }),
   gmailReject: (id: number) => request<{ ok: boolean }>('/gmail/candidates/' + id + '/reject', { method: 'POST' }),
@@ -31,5 +32,5 @@ export const api = {
   correctCategory: (id: number, category: string, remember_merchant: boolean) => request<{ ok: boolean }>(`/transactions/${id}/category`, { method: 'PATCH', body: JSON.stringify({ category, remember_merchant }) }),
   createGoal: (name: string, target: number) => request<Goal>('/goals', { method: 'POST', body: JSON.stringify({ name, target }) }),
   allocate: (id: number, amount: number) => request<{ ok: boolean }>(`/goals/${id}/allocate`, { method: 'POST', body: JSON.stringify({ amount }) }),
-  reconcile: (balance: number) => request<{ bank_balance: number }>('/balance/reconcile', { method: 'POST', body: JSON.stringify({ balance }) }),
+  reconcile: (balance: number, mode: 'opening' | 'current') => request<MoneyState>('/balance/reconcile', { method: 'POST', body: JSON.stringify({ balance, mode }) }),
 };

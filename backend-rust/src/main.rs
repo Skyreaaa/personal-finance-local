@@ -60,7 +60,13 @@ struct Goal {
 }
 #[derive(Serialize)]
 struct MoneyState {
-    bank_balance: i64, reserved: i64, available: i64, unfunded: i64, last_verified: Option<String>,
+    // The entered opening/current snapshot, never a direct bank API balance.
+    bank_balance: i64,
+    estimated_balance: i64,
+    net_change: i64,
+    balance_mode: String,
+    anchor_date: Option<String>,
+    reserved: i64, available: i64, unfunded: i64, last_verified: Option<String>,
 }
 #[derive(Serialize)]
 struct Totals { income: i64, expense: i64 }
@@ -71,10 +77,31 @@ fn setting(db: &Connection, key: &str) -> ApiResult<Option<String>> {
 fn money_state(db: &Connection) -> ApiResult<MoneyState> {
     let balance: i64 = setting(db, "account_balance")?.unwrap_or_else(|| "0".into()).parse()
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Invalid saved bank balance".into()))?;
+    let personal=setting(db,"data_mode")?.as_deref()==Some("personal");
+    // Existing personal balances were entered as opening amounts. Do not silently
+    // reinterpret them as today's verified bank balance during this upgrade.
+    let mode=if personal {setting(db,"balance_mode")?.unwrap_or_else(||"opening".into())}
+        else{"demo".into()};
+    let anchor_date=if mode=="current" {setting(db,"balance_anchor_date")?} else{None};
+    let net_change:i64=if mode=="opening" {
+        db.query_row("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount ELSE -amount END),0) FROM transactions",
+            [],|r|r.get(0))?
+    }else if mode=="current" {
+        let anchor=anchor_date.as_deref().unwrap_or("9999-12-31");
+        let cursor:i64=setting(db,"balance_anchor_id")?.unwrap_or_else(||"0".into())
+            .parse().map_err(|_|ApiError(StatusCode::INTERNAL_SERVER_ERROR,"Invalid balance anchor".into()))?;
+        // Older backfilled transactions are not charged a second time against
+        // a current bank snapshot. Same-day newly posted rows follow the cursor.
+        db.query_row("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount ELSE -amount END),0)             FROM transactions WHERE date>?1 OR (date=?1 AND id>?2)",
+            params![anchor,cursor],|r|r.get(0))?
+    }else{0};
+    let estimated=balance.saturating_add(net_change);
     let reserved: i64 = db.query_row("SELECT COALESCE(SUM(allocated),0) FROM goals", [], |r| r.get(0))?;
     Ok(MoneyState {
-        bank_balance: balance, reserved, available: balance.saturating_sub(reserved).max(0),
-        unfunded: reserved.saturating_sub(balance).max(0), last_verified: setting(db, "balance_check_date")?,
+        bank_balance:balance,estimated_balance:estimated,net_change,balance_mode:mode,anchor_date,
+        reserved,available:estimated.saturating_sub(reserved).max(0),
+        unfunded:reserved.saturating_sub(estimated.max(0)).max(0),
+        last_verified:setting(db,"balance_check_date")?,
     })
 }
 fn transactions(db: &Connection) -> ApiResult<Vec<Transaction>> {
@@ -87,7 +114,7 @@ fn transactions(db: &Connection) -> ApiResult<Vec<Transaction>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 fn goals(db: &Connection) -> ApiResult<Vec<Goal>> {
-    let mut remaining = money_state(db)?.bank_balance;
+    let mut remaining = money_state(db)?.estimated_balance.max(0);
     let mut stmt = db.prepare("SELECT id,name,target,allocated FROM goals ORDER BY id")?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,i64>(2)?, r.get::<_,i64>(3)?)))?;
     let mut result = Vec::new();
@@ -209,13 +236,25 @@ async fn allocate(State(s):State<AppState>,Path(id):Path<i64>,Json(p):Json<Alloc
     Ok(Json(json!({"ok":true,"goal_id":id,"allocated":allocated+p.amount,"available":available-p.amount})))
 }
 #[derive(Deserialize)]
-struct BalanceUpdate {balance:i64}
+struct BalanceUpdate {balance:i64,mode:Option<String>}
 async fn reconcile(State(s):State<AppState>,Json(p):Json<BalanceUpdate>) -> ApiResult<Json<MoneyState>> {
     if !(0..=1_000_000_000_000i64).contains(&p.balance) {return Err(invalid("Invalid bank balance"))}
+    let mode=p.mode.as_deref().unwrap_or("current");
+    if !matches!(mode,"opening"|"current"){return Err(invalid("Balance mode must be opening or current"))}
     let mut db=lock(&s)?;let tr=db.transaction()?;
-    let day=Utc::now().date_naive().to_string();
-    tr.execute("INSERT INTO settings(key,value) VALUES('account_balance',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[p.balance.to_string()])?;
-    tr.execute("INSERT INTO settings(key,value) VALUES('balance_check_date',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[day])?;
+    let day=chrono::Local::now().date_naive().to_string();
+    let last_id:i64=tr.query_row("SELECT COALESCE(MAX(id),0) FROM transactions",[],|r|r.get(0))?;
+    let anchor_id=if mode=="current"{last_id}else{0};
+    for (key,value) in [
+        ("account_balance",p.balance.to_string()),
+        ("balance_check_date",day.clone()),
+        ("balance_mode",mode.into()),
+        ("balance_anchor_id",anchor_id.to_string()),
+        ("balance_anchor_date",if mode=="current"{day}else{String::new()}),
+    ] {
+        tr.execute("INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key,value])?;
+    }
     tr.execute("INSERT INTO balance_checks(balance,timestamp) VALUES(?1,?2)",params![p.balance,Utc::now().to_rfc3339()])?;
     tr.commit()?;
     Ok(Json(money_state(&db)?))
@@ -452,6 +491,66 @@ mod tests {
         initialize(&db).unwrap();
         let count:i64=db.query_row("SELECT COUNT(*) FROM gmail_candidates",[],|r|r.get(0)).unwrap();
         assert_eq!(count,0);
+    }
+    fn empty_personal_ledger()->Connection{
+        let db=Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        db.execute("DELETE FROM transactions",[]).unwrap();
+        db.execute("DELETE FROM goals",[]).unwrap();
+        db.execute("UPDATE settings SET value='personal' WHERE key='data_mode'",[]).unwrap();
+        db.execute("UPDATE settings SET value='1700000' WHERE key='account_balance'",[]).unwrap();
+        db
+    }
+    #[test]
+    fn opening_balance_adds_income_and_subtracts_spending_and_goals(){
+        let db=empty_personal_ledger();
+        for (id,date,amount,kind) in [
+            ("income-one","2026-11-12",200_000,"income"),
+            ("expense-one","2026-11-13",350_000,"expense"),
+        ]{
+            db.execute("INSERT INTO transactions(source_id,date,merchant,amount,kind,method,category) VALUES(?1,?2,'SYNTHETIC',?3,?4,'Transfer','Other')",
+                params![id,date,amount,kind]).unwrap();
+        }
+        db.execute("INSERT INTO goals(name,target,allocated) VALUES('Synthetic goal',1000000,100000)",[]).unwrap();
+        let state=money_state(&db).unwrap();
+        assert_eq!(state.balance_mode,"opening");
+        assert_eq!(state.bank_balance,1_700_000);
+        assert_eq!(state.net_change,-150_000);
+        assert_eq!(state.estimated_balance,1_550_000);
+        assert_eq!(state.reserved,100_000);
+        assert_eq!(state.available,1_450_000);
+        db.execute("INSERT INTO gmail_candidates(email_id,date,merchant,amount,kind,method,category,status) VALUES('unconfirmed','2026-11-15','SYNTHETIC',800000,'expense','QRIS','Other','pending')",[]).unwrap();
+        assert_eq!(money_state(&db).unwrap().available,1_450_000);
+    }
+    #[test]
+    fn current_balance_snapshot_ignores_old_backfills(){
+        let db=empty_personal_ledger();
+        db.execute("UPDATE settings SET value='1200000' WHERE key='account_balance'",[]).unwrap();
+        db.execute("INSERT INTO settings(key,value) VALUES('balance_mode','current')",[]).unwrap();
+        db.execute("INSERT INTO settings(key,value) VALUES('balance_anchor_date','2026-11-17')",[]).unwrap();
+        for (id,date,amount,kind) in [
+            ("before","2026-11-10",100_000,"expense"),
+            ("current-day-before","2026-11-17",25_000,"expense"),
+        ]{
+            db.execute("INSERT INTO transactions(source_id,date,merchant,amount,kind,method,category) VALUES(?1,?2,'SYNTHETIC',?3,?4,'Transfer','Other')",
+                params![id,date,amount,kind]).unwrap();
+        }
+        let anchor_id:i64=db.query_row("SELECT MAX(id) FROM transactions",[],|r|r.get(0)).unwrap();
+        db.execute("INSERT INTO settings(key,value) VALUES('balance_anchor_id',?1)",
+            [anchor_id.to_string()]).unwrap();
+        for (id,date,amount,kind) in [
+            ("backfilled-old","2026-11-09",50_000,"expense"),
+            ("newer-income","2026-11-18",200_000,"income"),
+            ("newer-spending","2026-11-17",30_000,"expense"),
+        ]{
+            db.execute("INSERT INTO transactions(source_id,date,merchant,amount,kind,method,category) VALUES(?1,?2,'SYNTHETIC',?3,?4,'Transfer','Other')",
+                params![id,date,amount,kind]).unwrap();
+        }
+        let state=money_state(&db).unwrap();
+        assert_eq!(state.balance_mode,"current");
+        assert_eq!(state.net_change,170_000);
+        assert_eq!(state.estimated_balance,1_370_000);
+        assert_eq!(state.available,1_370_000);
     }
     #[test]
     fn money_state_never_counts_same_reserved_money_twice(){let db=Connection::open_in_memory().unwrap();initialize(&db).unwrap();let s=money_state(&db).unwrap();assert_eq!(s.bank_balance,7_850_000);assert_eq!(s.reserved,1_850_000);assert_eq!(s.available,6_000_000);}

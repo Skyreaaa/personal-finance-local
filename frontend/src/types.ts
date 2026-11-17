@@ -1,4 +1,11 @@
-export interface MoneyState { bank_balance: number; reserved: number; available: number; unfunded: number; last_verified: string | null }
+export interface MoneyState {
+  bank_balance: number;
+  estimated_balance: number;
+  net_change: number;
+  balance_mode: 'opening' | 'current' | 'demo';
+  anchor_date: string | null;
+  reserved: number; available: number; unfunded: number; last_verified: string | null;
+}
 export interface Transaction { id: number; source_id: string; date: string; merchant: string; amount: number; kind: 'income' | 'expense'; method: string; category: string; needs_review: number; description: string }
 export interface Goal { id: number; name: string; target: number; allocated: number; funded: number; progress: number }
 export interface Dashboard {

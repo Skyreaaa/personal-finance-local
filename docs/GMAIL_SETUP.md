@@ -86,9 +86,10 @@ inline elements (for example Penerima TOKO and Nominal Transaksi Rp 3.000,00).
 Unrecognized payment and transfer notification formats have separate safe diagnostic
 codes, but are NOT auto-imported. The user must still confirm parsed candidates.
 
-If old bank emails show as duplicates but there are no candidates, choose
-**Reprocess last 7 days** in Data sources. This explicit action reads up to 500 matching
-emails in the last seven days again, including messages an older parser marked seen.
+If older bank emails show as duplicates but there are no candidates, choose
+**Reprocess last 7 days** or **Reprocess last 30 days** in Data sources. These
+explicit actions read up to 500 matching messages in the selected rolling window,
+including messages an older parser marked seen.
 It never resets, deletes or re-adds approved/rejected candidates; email IDs remain
 deduplicated. The summary reports scanned, reprocessed, added, skipped and duplicates.
 Do not assume a successful scan proves all bank transactions are represented.
@@ -97,19 +98,23 @@ Do not assume a successful scan proves all bank transactions are represented.
 
 Review recipient, amount, date, transaction kind, method and category in the EMAIL IMPORT
 drawer. Confirm & add stores a local transaction, or Ignore rejects the candidate.
-Neither action changes the user's bank balance. No full Gmail body is kept locally.
+Neither action alters the actual bank account. Approving a candidate creates a
+local ledger transaction and affects Pennyglide's estimated available balance when
+the recorded baseline applies. No full Gmail body is kept locally.
 
 The Gmail parser is conservative. It first checks exact sender address allowlisting,
 then supports MIME text/plain and text/html bank notifications. Currently supported
 candidate formats include QRIS Pembayaran Berhasil with separate Penerima,
-Nominal Transaksi and Tanggal fields, and transfer success notifications with
-an explicit recipient and nominal. Rp 3.000,00 means Rp 3,000 (not 300,000).
+Nominal Transaksi and Tanggal fields; successful outgoing transfers with recipient
+and nominal; and incoming credits with an explicit received/success status,
+named Pengirim and amount (for example Jumlah Diterima). Income classification
+is conservative; unknown incoming formats are skipped rather than guessed. Rp 3.000,00 means Rp 3,000 (not 300,000).
 Merchant names containing parkir get an unverified Parking suggestion; all
 candidates still require your approval.
 
 Other notification formats are skipped and counted; Gmail message IDs may be marked
-seen even when a format was unsupported. Reprocess last 7 days intentionally retries
-such historical messages without reimporting previously reviewed candidates.
+seen even when a format was unsupported. Reprocess last 7/30 days intentionally
+retries such historical messages without reimporting previously reviewed candidates.
 The app never stores full email HTML, account/PAN/reference fields or OAuth tokens
 in the SQLite transaction ledger. Real-world coverage is not yet verified.
 
@@ -125,7 +130,8 @@ use https://myaccount.google.com/connections .
   JSON, and restart the Rust API after replacing it.
 - Sender filter missing: set real sender addresses in .env, restart Rust.
 - Token expired: reconnect, especially when OAuth is in Testing mode.
-- No candidates: use Reprocess last 7 days to retry emails an old parser skipped.
+- No candidates: use Reprocess last 30 days to retry old notifications, and review
+  reason counters. Incoming credits without an explicit sender may remain skipped.
   Check skipped and reprocessed counts, sender filter, MIME format and whether the
   notification includes unambiguous nominal and recipient fields.
 - Local frontend port is 9999; Rust API and OAuth callback port are 9998.
@@ -134,3 +140,31 @@ Local API endpoints: GET /api/gmail/status; POST /api/gmail/connect;
 GET /api/gmail/callback; POST /api/gmail/sync; GET /api/gmail/candidates;
 POST /api/gmail/candidates/{id}/approve; POST /api/gmail/candidates/{id}/reject;
 POST /api/gmail/disconnect.
+
+
+## Balance baseline and estimated available funds
+
+Pennyglide never reads your live bank account. For a personal workspace, the recorded
+baseline is treated as an **opening balance** unless you explicitly create a current
+snapshot. Existing personal balances from earlier versions are interpreted as
+openings because users may have entered starting balances before importing records.
+The opening balance is assumed to precede **all transactions currently in this
+local ledger**, not necessarily just 30 days of Gmail history. Confirm that this
+matches the real date on which you established your opening balance.
+
+    Estimated balance = opening balance + recorded income - recorded expenses
+    Available to spend = max(0, estimated balance - virtual goal allocations)
+
+Gmail candidates do not change this calculation until explicitly confirmed. If
+income is missing or emails were skipped, the projected amount can be inaccurate.
+
+In the balance dialog, select **Current bank balance (reconcile)** when entering
+an actual balance already reflecting prior transactions. The app takes a new
+checkpoint and excludes older dated transactions, avoiding double-counting historical
+backfills. Since imported email records currently store a date but not a verified
+transaction time, same-day backfills may require another manual reconciliation.
+
+Select **Opening balance** only when the amount is before the recorded transactions
+you intend to include. Do not enter today's real bank balance as an opening balance
+unless your ledger is empty. Historical data and database files are never deleted
+during this change.

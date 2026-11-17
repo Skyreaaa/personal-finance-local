@@ -325,9 +325,13 @@ async fn gmail_get(service:&GmailService,token:&str,url:&str,query:Vec<(&str,Str
     }
     response.json().await.map_err(|_|problem(StatusCode::BAD_GATEWAY,"Could not decode Gmail response"))
 }
+fn supported_sync_window(days:u16,reprocess:bool)->bool {
+    matches!(days,7|30|90) && (!reprocess||matches!(days,7|30))
+}
 pub async fn sync_inner(state:&AppState, days:u16, reprocess:bool)->ApiResult<SyncSummary>{
-    if days!=7 && days!=90 {return Err(invalid("Gmail window must be 7 or 90 days"))}
-    if reprocess && days!=7 {return Err(invalid("Reprocessing is only available for the last 7 days"))}
+    if !supported_sync_window(days,reprocess){
+        return Err(invalid("Use a 7/30/90-day scan, or reprocess only the last 7 or 30 days"))
+    }
     ensure_personal_database(state)?;
     if state.gmail.senders.is_empty(){return Err(invalid("Configure PENNYGLIDE_GMAIL_SENDERS before syncing"))}
     if state.gmail.client.is_none(){return Err(invalid("Google OAuth credentials not configured"))}
@@ -530,6 +534,15 @@ mod tests{
         assert_eq!(extract_candidate("Pembayaran Berhasil",&mail,true).err(),Some("missing_amount"));
         let empty=serde_json::json!({"payload":{"mimeType":"multipart/alternative","parts":[]}});
         assert_eq!(extract_candidate("Pembayaran Berhasil",&empty,true).err(),Some("missing_mime_body"));
+    }
+    #[test]
+    fn thirty_day_sync_retries_are_explicit_and_bounded(){
+        assert!(supported_sync_window(30,true));
+        assert!(supported_sync_window(30,false));
+        assert!(supported_sync_window(90,false));
+        assert!(!supported_sync_window(90,true));
+        assert!(!supported_sync_window(365,true));
+        assert!(!supported_sync_window(0,false));
     }
     #[test]
     fn reprocess_never_duplicates_approved_or_rejected_transactions(){
