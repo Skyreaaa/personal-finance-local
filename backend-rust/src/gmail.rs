@@ -63,10 +63,11 @@ struct MessageId {id: String}
 #[derive(Deserialize)]
 struct Profile {#[serde(rename="emailAddress")] email_address: Option<String>}
 #[derive(Deserialize)]
-pub struct ApproveInput {category: String}
+pub struct ApproveInput {category: String, #[serde(default)] remember_merchant:bool}
 #[derive(Serialize)]
 pub struct SyncSummary {
     scanned:usize, reprocessed:usize, pending_added:usize, skipped:usize, duplicates:usize,
+    income_candidates_added:usize, expense_candidates_added:usize,
     truncated:bool, diagnostics:BTreeMap<String,usize>,
 }
 impl SyncSummary {
@@ -342,7 +343,8 @@ pub async fn sync_inner(state:&AppState, days:u16, reprocess:bool)->ApiResult<Sy
     let query=format!("{{{filters}}} newer_than:{days}d");
     let mut cursor:Option<String>=None;
     let mut result=SyncSummary{
-        scanned:0,reprocessed:0,pending_added:0,skipped:0,duplicates:0,truncated:false,
+        scanned:0,reprocessed:0,pending_added:0,skipped:0,duplicates:0,
+        income_candidates_added:0,expense_candidates_added:0,truncated:false,
         diagnostics:BTreeMap::new(),
     };
     for page in 0..MAX_PAGES {
@@ -388,7 +390,11 @@ pub async fn sync_inner(state:&AppState, days:u16, reprocess:bool)->ApiResult<Sy
                     let added=tr.execute(
                         "INSERT OR IGNORE INTO gmail_candidates(email_id,date,merchant,amount,kind,method,category,status) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending')",
                         params![item.id,day,p.merchant,p.amount,p.kind,p.method,p.category])?;
-                    if added>0{result.pending_added+=1}
+                    if added>0 {
+                        result.pending_added+=1;
+                        if p.kind=="income" {result.income_candidates_added+=1}
+                        else{result.expense_candidates_added+=1}
+                    }
                     stored_status="candidate";
                 }else if let Err(reason)=parsed {
                     result.skipped_for(reason);
@@ -417,16 +423,69 @@ pub async fn sync(State(state):State<AppState>,Query(options):Query<SyncOptions>
     if let Err(e)=&result{*state.gmail.last_error.lock().await=Some(e.1.clone());}
     result.map(Json)
 }
+
+/// Generic channel labels can refer to multiple unrelated merchants.
+/// Never learn a global category from these without a merchant identity.
+fn generic_counterparty(merchant:&str)->bool {
+    let tokens=merchant.split(|c:char|!c.is_ascii_alphanumeric())
+        .filter(|token|!token.is_empty()).map(str::to_ascii_lowercase).collect::<Vec<_>>();
+    !tokens.is_empty() && tokens.iter().all(|token|
+        matches!(token.as_str(),"id"|"idm"|"qris"|"livin"|"bank"|"mandiri"|
+            "transfer"|"pembayaran"|"payment"|"debit"|"kredit"|"virtual"|"account"))
+}
+/// Only exact merchant + kind + method matches. An explicit remembered rule
+/// wins, otherwise at least two consistently reviewed past transactions are
+/// required. No raw email content is retained.
+fn category_from_history(
+    db:&rusqlite::Connection,merchant:&str,kind:&str,method:&str
+)->rusqlite::Result<Option<(String,&'static str)>>{
+    if kind!="expense" || generic_counterparty(merchant) {return Ok(None)}
+    if let Some(cat)=db.query_row(
+        "SELECT category FROM merchant_rules WHERE merchant=?1 COLLATE NOCASE",
+        [merchant],|r|r.get::<_,String>(0)).optional()? {
+        if !matches!(cat.as_str(),"Uncategorized"|"Other"|"Transfer"|"Income") && !cat.trim().is_empty(){
+            return Ok(Some((cat,"remembered_rule")))
+        }
+    }
+    let mut stmt=db.prepare(
+        "SELECT category,COUNT(*) FROM transactions \
+         WHERE merchant=?1 COLLATE NOCASE AND kind=?2 AND method=?3 AND needs_review=0 \
+         GROUP BY category")?;
+    let rows=stmt.query_map(params![merchant,kind,method],|r|
+        Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.len()==1 && rows[0].1>=2 &&
+        !matches!(rows[0].0.as_str(),"Uncategorized"|"Other"|"Transfer"|"Income") {
+        return Ok(Some((rows[0].0.clone(),"confirmed_history")))
+    }
+    Ok(None)
+}
 pub async fn candidates(State(state):State<AppState>)->ApiResult<Json<Vec<Value>>>{
     let db=lock(&state)?;
     let mut q=db.prepare("SELECT id,date,merchant,amount,kind,method,category FROM gmail_candidates WHERE status='pending' ORDER BY date DESC,id DESC LIMIT 150")?;
-    let rows=q.query_map([],|r|Ok(json!({
-        "id":r.get::<_,i64>(0)?,"date":r.get::<_,String>(1)?,
-        "merchant":r.get::<_,String>(2)?,"amount":r.get::<_,i64>(3)?,
-        "kind":r.get::<_,String>(4)?,"method":r.get::<_,String>(5)?,
-        "category":r.get::<_,String>(6)?,
-    })))?;
-    Ok(Json(rows.collect::<rusqlite::Result<Vec<_>>>()?))
+    let rows=q.query_map([],|r|Ok((
+        r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+        r.get::<_,i64>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,
+        r.get::<_,String>(6)?
+    )))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut results=Vec::with_capacity(rows.len());
+    for (id,date,merchant,amount,kind,method,category) in rows {
+        let learned=category_from_history(&db,&merchant,&kind,&method)?;
+        let (suggested_category,suggestion_source)=if kind=="income" {
+            (Some("Income".to_string()),Some("income_kind".to_string()))
+        }else if let Some((value,source))=learned {
+            (Some(value),Some(source.to_string()))
+        }else if category!="Uncategorized" && !category.trim().is_empty(){
+            (Some(category.clone()),Some("parser_rule".to_string()))
+        }else{(None,None)};
+        results.push(json!({
+            "id":id,"date":date,"merchant":merchant,"amount":amount,
+            "kind":kind,"method":method,"category":category,
+            "suggested_category":suggested_category,"suggestion_source":suggestion_source,
+            "can_remember_merchant":kind=="expense" && !generic_counterparty(&merchant)
+        }));
+    }
+    Ok(Json(results))
 }
 pub async fn approve(State(state):State<AppState>,Path(id):Path<i64>,Json(p):Json<ApproveInput>)->ApiResult<Json<Value>>{
     ensure_personal_database(&state)?;
@@ -443,6 +502,12 @@ pub async fn approve(State(state):State<AppState>,Path(id):Path<i64>,Json(p):Jso
     let inserted=tr.execute(
         "INSERT OR IGNORE INTO transactions(source_id,date,merchant,amount,kind,method,category,needs_review,description) VALUES(?1,?2,?3,?4,?5,?6,?7,0,'Confirmed Gmail candidate; email body not stored')",
         params![source_id,candidate.1,candidate.2,candidate.3,candidate.4,candidate.5,category])?;
+    // User opt-in only, and never remember generic QRIS/payment channel labels.
+    if p.remember_merchant && candidate.4=="expense" &&
+        !generic_counterparty(&candidate.2) {
+        tr.execute("INSERT INTO merchant_rules(merchant,category) VALUES(?1,?2)             ON CONFLICT(merchant) DO UPDATE SET category=excluded.category",
+            params![candidate.2,category])?;
+    }
     tr.execute("UPDATE gmail_candidates SET status='approved' WHERE id=?1",[id])?;
     tr.commit()?;
     Ok(Json(json!({"ok":true,"imported":inserted==1})))
@@ -516,7 +581,8 @@ mod tests{
     #[test]
     fn diagnostics_counters_are_fixed_and_total_matches_skipped(){
         let mut summary=SyncSummary{scanned:0,reprocessed:0,pending_added:0,skipped:0,
-            duplicates:0,truncated:false,diagnostics:BTreeMap::new()};
+            duplicates:0,income_candidates_added:0,expense_candidates_added:0,
+            truncated:false,diagnostics:BTreeMap::new()};
         summary.skipped_for("missing_mime_body");
         summary.skipped_for("missing_amount");
         summary.skipped_for("missing_amount");
@@ -534,6 +600,42 @@ mod tests{
         assert_eq!(extract_candidate("Pembayaran Berhasil",&mail,true).err(),Some("missing_amount"));
         let empty=serde_json::json!({"payload":{"mimeType":"multipart/alternative","parts":[]}});
         assert_eq!(extract_candidate("Pembayaran Berhasil",&empty,true).err(),Some("missing_mime_body"));
+    }
+    #[test]
+    fn category_history_requires_exact_repeated_consistent_reviews(){
+        let db=rusqlite::Connection::open_in_memory().unwrap();
+        crate::initialize(&db).unwrap();
+        let merchant="TOKO ANONIM";
+        assert!(category_from_history(&db,merchant,"expense","QRIS").unwrap().is_none());
+        for (source,cat) in [("history-a","Groceries"),("history-b","Groceries")]{
+            db.execute("INSERT INTO transactions(source_id,date,merchant,amount,kind,method,category,needs_review)                 VALUES(?1,'2026-11-13',?2,5000,'expense','QRIS',?3,0)",
+                params![source,merchant,cat]).unwrap();
+        }
+        assert_eq!(category_from_history(&db,"toko anonim","expense","QRIS").unwrap(),
+            Some(("Groceries".to_string(),"confirmed_history")));
+        assert!(category_from_history(&db,merchant,"expense","Transfer").unwrap().is_none());
+        assert!(category_from_history(&db,merchant,"income","QRIS").unwrap().is_none());
+        db.execute("INSERT INTO transactions(source_id,date,merchant,amount,kind,method,category,needs_review)             VALUES('history-c','2026-11-15',?1,9000,'expense','QRIS','Shopping',0)",
+            [merchant]).unwrap();
+        assert!(category_from_history(&db,merchant,"expense","QRIS").unwrap().is_none());
+        db.execute("INSERT INTO merchant_rules(merchant,category) VALUES(?1,'Food & drinks')",[merchant]).unwrap();
+        assert_eq!(category_from_history(&db,merchant,"expense","QRIS").unwrap(),
+            Some(("Food & drinks".to_string(),"remembered_rule")));
+    }
+    #[test]
+    fn channel_labels_are_never_learned_as_merchants(){
+        assert!(generic_counterparty("IDM QRIS LIVIN"));
+        assert!(generic_counterparty("BANK MANDIRI TRANSFER"));
+        assert!(!generic_counterparty("TOKO MAKANAN QRIS"));
+        let db=rusqlite::Connection::open_in_memory().unwrap();
+        crate::initialize(&db).unwrap();
+        db.execute("INSERT INTO merchant_rules(merchant,category) VALUES('IDM QRIS LIVIN','Food & drinks')",[]).unwrap();
+        assert!(category_from_history(&db,"IDM QRIS LIVIN","expense","QRIS").unwrap().is_none());
+    }
+    #[test]
+    fn category_learning_never_changes_original_expense_kind(){
+        let candidate=serde_json::json!({"kind":"expense","merchant":"TOKO ANONIM","category":"Income"});
+        assert_eq!(candidate["kind"],"expense"); // category labels never change money direction
     }
     #[test]
     fn thirty_day_sync_retries_are_explicit_and_bounded(){

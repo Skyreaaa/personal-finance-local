@@ -176,13 +176,19 @@ async fn dashboard(State(s):State<AppState>) -> ApiResult<Json<Value>> {
     let score=if t.income>0 {
         Some((40.0 + (t.income.saturating_sub(t.expense).max(0) as f64 / t.income as f64).min(1.0)*65.0).round().min(100.0) as i64)
     } else { None };
-    let review_count=txs.iter().filter(|t|t.needs_review!=0).count();
+    let recorded_review_count=txs.iter().filter(|t|t.needs_review!=0).count();
+    let (gmail_pending,gmail_income_pending):(i64,i64)=db.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN kind='income' THEN 1 ELSE 0 END),0)          FROM gmail_candidates WHERE status='pending'",[],
+        |r|Ok((r.get(0)?,r.get(1)?)))?;
+    let review_count=recorded_review_count+gmail_pending.max(0) as usize;
     let data_mode=setting(&db,"data_mode")?.unwrap_or_else(||"demo".into());
     Ok(Json(json!({
         "data_mode":data_mode,"balance":money_state(&db)?,"totals":t,"score":score,
         "score_disclaimer":"Internal estimate, not a credit score",
         "goals":goals(&db)?,"streak_weeks":streak(&db)?,
-        "review_count":review_count,"transactions":txs.iter().take(8).cloned().collect::<Vec<_>>(),
+        "review_count":review_count,
+        "review_breakdown":{"recorded":recorded_review_count,"gmail_pending":gmail_pending,"gmail_income_pending":gmail_income_pending},
+        "transactions":txs.iter().take(8).cloned().collect::<Vec<_>>(),
         "categories":categories,"methods":methods,
         "sync":gmail_status
     })))

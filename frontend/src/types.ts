@@ -12,6 +12,7 @@ export interface Dashboard {
   data_mode?: 'demo' | 'personal';
   balance: MoneyState; totals: { income: number; expense: number }; score: number | null;
   score_disclaimer: string; goals: Goal[]; streak_weeks: number; review_count: number;
+  review_breakdown?: { recorded: number; gmail_pending: number; gmail_income_pending: number };
   transactions: Transaction[]; categories: Record<string, number>; methods: Record<string, number>;
   sync: { enabled: boolean; mode: string; interval_minutes: number; message: string;
     connected?: boolean; configured?: boolean; senders_configured?: boolean; personal_mode?: boolean;
@@ -31,8 +32,12 @@ export interface GmailStatus {
 export interface GmailCandidate {
   id: number; date: string; merchant: string; amount: number;
   kind: 'income' | 'expense'; method: string; category: string;
+  suggested_category?: string | null;
+  suggestion_source?: 'remembered_rule' | 'confirmed_history' | 'parser_rule' | 'income_kind' | null;
+  can_remember_merchant?: boolean;
 }
 export interface GmailSyncSummary {
   scanned: number; reprocessed?: number; pending_added: number; skipped: number;
+  income_candidates_added?: number; expense_candidates_added?: number;
   duplicates: number; truncated: boolean; diagnostics?: Record<string, number>;
 }

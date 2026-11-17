@@ -79,10 +79,9 @@ function Progress({ value, color = 'blue' }: { value: number; color?: 'blue' | '
 function Empty({ title, message }: { title: string; message: string }) { return <div className="empty-state"><CircleHelp size={25} /><strong>{title}</strong><span>{message}</span></div>; }
 
 function categorySuggestion(transaction: Transaction): string {
-  if (transaction.category && transaction.category !== 'Uncategorized') return transaction.category;
-  if (transaction.merchant === 'Kopi Tuku') return 'Food & drinks';
-  if (transaction.merchant === 'PT Media Digital') return 'Subscriptions';
-  return 'Uncategorized';
+  // Do not infer personal merchant rules from hardcoded demo-name examples.
+  return transaction.category && transaction.category !== 'Uncategorized'
+    ? transaction.category : 'Uncategorized';
 }
 
 function CategorySelector({ transaction, disabled, onSelect }: {
@@ -134,14 +133,17 @@ export default function App() {
   const [gmailCandidates, setGmailCandidates] = useState<GmailCandidate[]>([]);
   const [gmailScanSummary, setGmailScanSummary] = useState<GmailSyncSummary | null>(null);
   const [gmailChoices, setGmailChoices] = useState<Record<number, string>>({});
+  const [gmailRemember, setGmailRemember] = useState<Record<number, boolean>>({});
   const [gmailBusy, setGmailBusy] = useState(false);
   const [categorySavingId, setCategorySavingId] = useState<number | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
 
   const reload = useCallback(async () => {
     try {
-      const [dashboard, transactions, reports] = await Promise.all([api.dashboard(), api.transactions(), api.reports()]);
-      setData(dashboard); setTx(transactions); setReport(reports); setError('');
+      const [dashboard, transactions, reports, candidates] =
+        await Promise.all([api.dashboard(), api.transactions(), api.reports(), api.gmailCandidates()]);
+      setData(dashboard); setTx(transactions); setReport(reports);
+      setGmailCandidates(candidates); setError('');
     } catch (e) { setError((e as Error).message); }
     finally { setLoading(false); }
   }, []);
@@ -149,6 +151,19 @@ export default function App() {
   const refreshGmail = useCallback(async () => {
     const [status, candidates] = await Promise.all([api.gmailStatus(), api.gmailCandidates()]);
     setGmailStatus(status); setGmailCandidates(candidates);
+  }, []);
+  // Keep review counts synchronized while background Gmail polling runs.
+  // Only read local API state; never poll Gmail directly from the browser.
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      void Promise.all([api.dashboard(), api.gmailCandidates()])
+        .then(([dashboard, candidates]) => {
+          setData(dashboard);
+          setGmailCandidates(candidates);
+        }).catch(() => {});
+    }, 60_000);
+    return () => window.clearInterval(interval);
   }, []);
   useEffect(() => {
     if (drawer !== 'sync') return;
@@ -216,6 +231,9 @@ export default function App() {
   const totals = data?.totals ?? { income: 0, expense: 0 };
   const available = data?.balance.available ?? 0;
   const reviewed = useMemo(() => tx.filter(t => t.needs_review), [tx]);
+  const pendingTotal = Math.max(data?.review_count ?? 0, reviewed.length + gmailCandidates.length);
+  const gmailPendingIncome = data?.review_breakdown?.gmail_income_pending ??
+    gmailCandidates.filter(c => c.kind === 'income').length;
   const spendCategories = useMemo(() => {
     const sums: Record<string, number> = {};
     tx.filter(item => item.kind === 'expense').forEach(item => {
@@ -267,9 +285,11 @@ export default function App() {
       const result = reprocessWindow === 30 ? await api.gmailReprocessMonth() :
         reprocessWindow === 7 ? await api.gmailReprocessWeek() : await api.gmailSync();
       setGmailScanSummary(result);
-      await refreshGmail();
+      await Promise.all([refreshGmail(),reload()]);
       setNotice('Gmail: ' + result.scanned + ' scanned, ' + (result.reprocessed ?? 0) +
-        ' reprocessed, ' + result.pending_added + ' new candidates, ' +
+        ' reprocessed, ' + result.pending_added + ' new candidates (' +
+        (result.income_candidates_added ?? 0) + ' incoming, ' +
+        (result.expense_candidates_added ?? 0) + ' outgoing), ' +
         result.skipped + ' skipped, ' + result.duplicates + ' duplicates' +
         (result.truncated ? ' (scan limit reached)' : '') + '.');
       window.setTimeout(()=>setNotice(''),9000);
@@ -282,9 +302,14 @@ export default function App() {
     try {
       if (action==='approve') {
         const candidate=gmailCandidates.find(item=>item.id===id);
-        const category=gmailChoices[id] || (candidate?.category && candidate.category !== 'Uncategorized' && categoryOptions.includes(candidate.category) ? candidate.category : candidate?.kind==='income' ? 'Income' : '');
+        const category=gmailChoices[id] || (candidate?.suggested_category &&
+          categoryOptions.includes(candidate.suggested_category) ? candidate.suggested_category :
+          candidate?.category && candidate.category !== 'Uncategorized' &&
+          categoryOptions.includes(candidate.category) ? candidate.category :
+          candidate?.kind==='income' ? 'Income' : '');
         if (!category){setError('Choose a category before confirming the transaction.');return;}
-        await api.gmailApprove(id,category);
+        await api.gmailApprove(id,category,Boolean(gmailRemember[id] && candidate?.can_remember_merchant &&
+          candidate?.kind === 'expense'));
       } else {await api.gmailReject(id);}
       await Promise.all([refreshGmail(),reload()]);
       setNotice(action==='approve' ? 'Confirmed Gmail transaction added to local records.' : 'Candidate ignored.');
@@ -301,6 +326,59 @@ export default function App() {
       setNotice('Local Gmail authorization removed.');
     }catch(e){setError((e as Error).message);}
     finally{setGmailBusy(false);}
+  }
+
+  function candidateCategory(candidate: GmailCandidate): string {
+    if (gmailChoices[candidate.id]) return gmailChoices[candidate.id];
+    const suggestion = candidate.suggested_category ?? candidate.category;
+    if (suggestion && suggestion !== 'Uncategorized' && categoryOptions.includes(suggestion)) return suggestion;
+    return candidate.kind === 'income' ? 'Income' : '';
+  }
+
+  function renderGmailCandidate(candidate: GmailCandidate) {
+    const chosen = candidateCategory(candidate);
+    const reason = candidate.suggestion_source === 'remembered_rule'
+      ? 'Suggested from a category rule you previously saved for this merchant.'
+      : candidate.suggestion_source === 'confirmed_history'
+      ? 'Suggested from 2+ consistently categorized transactions with this exact merchant and payment method.'
+      : candidate.suggestion_source === 'parser_rule'
+      ? 'Suggested from notification details; not yet verified.'
+      : candidate.suggestion_source === 'income_kind'
+      ? 'Incoming funds detected; confirm the direction and source before recording.'
+      : !candidate.can_remember_merchant && candidate.kind === 'expense'
+      ? 'Generic payment-channel label; cannot safely learn this merchant.'
+      : 'No reliable category history yet. Select a category before confirming.';
+    return <div className="gmail-candidate" key={candidate.id}>
+      <div className="gmail-candidate-summary">
+        <strong>{candidate.merchant}</strong>
+        <span>{candidate.date} · {candidate.method} · {candidate.kind} · Gmail candidate (not recorded)</span>
+        <b>{candidate.kind === 'expense' ? '−' : '+'}{currency(candidate.amount)}</b>
+      </div>
+      <p className="candidate-provenance">{reason}</p>
+      <label>Category
+        <select value={chosen}
+          onChange={e => setGmailChoices(prev => ({...prev, [candidate.id]:e.target.value}))}
+          disabled={gmailBusy}>
+          <option value="" disabled>Select a category</option>
+          {categoryOptions.filter(option => candidate.kind === 'income' ? option === 'Income' :
+            option !== 'Income').map(option =>
+            <option value={option} key={option}>{option}</option>)}
+        </select>
+      </label>
+      {candidate.kind === 'expense' && candidate.can_remember_merchant &&
+        <label className="gmail-remember-row">
+          <input type="checkbox" checked={Boolean(gmailRemember[candidate.id])}
+            onChange={e => setGmailRemember(prev => ({...prev,[candidate.id]:e.target.checked}))}
+            disabled={gmailBusy}/>
+          Remember this category for this exact merchant
+        </label>}
+      <div className="gmail-actions">
+        <button className="primary" disabled={gmailBusy || !chosen}
+          onClick={() => void gmailDecision(candidate.id,'approve')}>Confirm &amp; add</button>
+        <button className="secondary" disabled={gmailBusy}
+          onClick={() => void gmailDecision(candidate.id,'reject')}>Ignore</button>
+      </div>
+    </div>;
   }
 
   const themeButton = <button className="icon-button theme-control" onClick={() => void toggleTheme()} aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`} title="Change theme with wave transition">{theme === 'light' ? <Moon size={19} /> : <Sun size={19} />}</button>;
@@ -357,7 +435,7 @@ export default function App() {
           </div>
           <div className="mobile-finance-pulse card reveal" style={{ '--order': 1 } as CSSProperties}>
             <div className="mobile-score-pulse"><span>Financial wellness</span><strong>{data.score ?? '—'}<small> /100 · estimate</small></strong></div>
-            <div className="mobile-review-pulse"><span>Review queue</span><strong>{reviewed.length} to review</strong><button className="pill pill-blue" onClick={() => changePage('Transactions')}>Fix categories</button></div>
+            <div className="mobile-review-pulse"><span>Review queue</span><strong>{pendingTotal} to review</strong><button className="pill pill-blue" onClick={() => changePage('Transactions')}>Review items</button></div>
           </div>
           <div className="mobile-monthly card reveal" style={{ '--order': 2 } as CSSProperties}>
             <h2>This month</h2><div className="mobile-monthly-totals"><span>Income {currency(totals.income)}</span><span>Spent {currency(totals.expense)}</span></div>
@@ -367,7 +445,7 @@ export default function App() {
           <div className="overview-mid">
             <section className="card reviews-card texture-grain reveal" style={{ '--order': 4 } as CSSProperties}>
               <div className="card-top review-heading">
-                <div><h2>{reviewed.length} transactions need review</h2><p>Recorded items · confirm suggestions before applying rules</p></div>
+                <div><h2>{pendingTotal} items need review</h2><p>Gmail candidates are not recorded until you confirm; category reviews are separate.</p></div>
                 <button className="review-now" onClick={() => changePage('Transactions')}>Review now <ArrowRight size={15}/></button>
               </div>
               <div className="transaction-preview">
@@ -379,7 +457,17 @@ export default function App() {
                   <b>−{currency(t.amount)}</b>
                   <CategorySelector transaction={t} disabled={categorySavingId !== null} onSelect={selected => void saveCategoryInline(t, selected)} />
                 </div>)}
-                {reviewed.length === 0 && <div className="inline-empty">All categories have been reviewed.</div>}
+                {reviewed.length < 3 && gmailCandidates.slice(0,3-reviewed.length).map(candidate =>
+                  <div key={'gmail-'+candidate.id} className="preview-row">
+                    <button className="preview-merchant" onClick={() => changePage('Transactions')}
+                      aria-label={'Review unrecorded Gmail candidate ' + candidate.merchant}>
+                      <span className="avatar">{candidate.merchant.charAt(0)}</span>
+                      <span className="preview-meta"><strong>{candidate.merchant}</strong>
+                        <small>Gmail candidate · not recorded · {candidate.date}</small></span>
+                    </button>
+                    <b>{candidate.kind==='income' ? '+' : '−'}{currency(candidate.amount)}</b>
+                  </div>)}
+                {pendingTotal === 0 && <div className="inline-empty">No Gmail candidates or recorded transactions awaiting review.</div>}
               </div>
             </section>
             <button className="card category-card texture-rings reveal" style={{ '--order': 5 } as CSSProperties} onClick={() => setDrawer('categories')}>
@@ -423,16 +511,28 @@ export default function App() {
         {page === 'Transactions' && <>
           <div className="transaction-desktop-layout">
             <section className="card review-queue-panel texture-grain reveal" style={{ '--order': 0 } as CSSProperties}>
-              <div className="card-top"><div><h2>Needs review</h2><p>Categorize uncertain merchants. Confirm before learning a rule.</p></div><Pill tone="peach">{reviewed.length} pending</Pill></div>
+              <div className="card-top"><div><h2>Needs review</h2><p>Review unrecorded Gmail candidates and uncategorized transactions in one place.</p></div><Pill tone="peach">{pendingTotal} pending</Pill></div>
               <div className="queue-items">
-                {reviewed.slice(0, 5).map(t => <div className="queue-item" key={t.id}>
-                  <button className="queue-merchant" onClick={() => openReview(t)}><strong>{t.merchant}</strong><small>{t.method} · Suggested category (unconfirmed)</small></button>
-                  <CategorySelector transaction={t} disabled={categorySavingId !== null} onSelect={selected => void saveCategoryInline(t, selected)} />
-                  <b>−{currency(t.amount)}</b>
-                </div>)}
-                {reviewed.length === 0 && <div className="inline-empty">No transactions awaiting review.</div>}
+                {gmailCandidates.length > 0 && <div className="queue-group">
+                  <h3>Gmail candidates <span>{gmailCandidates.length} unrecorded</span></h3>
+                  <p className="gmail-help">Review the amount, direction and category. Only Confirm &amp; add creates a transaction.</p>
+                  <div className="review-gmail-grid">{gmailCandidates.slice(0,8).map(renderGmailCandidate)}</div>
+                  {gmailCandidates.length > 8 && <button className="secondary review-more" onClick={() => setDrawer('sync')}>
+                    View all {gmailCandidates.length} Gmail candidates
+                  </button>}
+                </div>}
+                {reviewed.length > 0 && <div className="queue-group">
+                  <h3>Recorded transactions <span>{reviewed.length} need category review</span></h3>
+                  {reviewed.slice(0,5).map(t => <div className="queue-item" key={t.id}>
+                    <button className="queue-merchant" onClick={() => openReview(t)}><strong>{t.merchant}</strong><small>{t.method} · Already recorded · Category unverified</small></button>
+                    <CategorySelector transaction={t} disabled={categorySavingId !== null} onSelect={selected => void saveCategoryInline(t, selected)} />
+                    <b>{t.kind==='income' ? '+' : '−'}{currency(t.amount)}</b>
+                  </div>)}
+                  {reviewed.length > 5 && <button className="review-more secondary" onClick={() => openReview(reviewed[0])}>Review recorded items</button>}
+                </div>}
+                {pendingTotal === 0 && <div className="inline-empty">No Gmail candidates or recorded transactions awaiting review.</div>}
               </div>
-              {reviewed.length > 0 && <button className="review-now queue-cta" onClick={() => openReview(reviewed[0])}>Start reviewing <ArrowRight size={15}/></button>}
+              {reviewed.length > 0 && <button className="review-now queue-cta" onClick={() => openReview(reviewed[0])}>Review recorded categories <ArrowRight size={15}/></button>}
             </section>
             <div className="transaction-sidebar">
               <section className="card method-summary texture-rings reveal" style={{ '--order': 1 } as CSSProperties}>
@@ -441,7 +541,10 @@ export default function App() {
                 {paymentMethods.length === 0 && <div className="inline-empty">No payment methods recorded.</div>}
               </section>
               <section className="card suggestion-explainer reveal" style={{ '--order': 2 } as CSSProperties}>
-                <h2>Category suggestions</h2><p>Recipient rules only after your confirmation.</p><small>Never assume the recipient name reveals the purpose of a transfer.</small>
+                <h2>Category suggestions</h2>
+                <p>Saved rules and repeated, consistently confirmed transactions can suggest a category for an exact merchant and payment method.</p>
+                <small>No automatic approval. Generic QRIS channel labels are not learned as merchants.</small>
+                <p className="gmail-help">Incoming Gmail candidates awaiting review: {gmailPendingIncome}. If an expected incoming transfer is missing, check the bank notification's sender and format; a scan cannot prove all deposits were found.</p>
               </section>
             </div>
           </div>
@@ -464,9 +567,14 @@ export default function App() {
           </section>
           <div className="transaction-mobile-list">
             <section className="card mobile-review-banner texture-ticks reveal">
-              <h2>{reviewed.length} transactions to verify</h2><p>Suggestions remain unverified until reviewed.</p>
-              {reviewed.length > 0 && <button className="mobile-review-action" onClick={() => openReview(reviewed[0])}>Review {reviewed.length} <ArrowRight size={14}/></button>}
+              <h2>{pendingTotal} items to verify</h2><p>{gmailCandidates.length} unrecorded Gmail candidates · {reviewed.length} recorded category reviews</p>
+              {pendingTotal > 0 && <button className="mobile-review-action" onClick={() => gmailCandidates.length > 0 ? setDrawer('sync') : openReview(reviewed[0])}>Review items <ArrowRight size={14}/></button>}
             </section>
+            {gmailCandidates.length > 0 && <section className="mobile-gmail-review">
+              <div className="mobile-section-label">GMAIL CANDIDATES — NOT RECORDED</div>
+              {gmailCandidates.slice(0,4).map(renderGmailCandidate)}
+              {gmailCandidates.length > 4 && <button className="secondary review-more" onClick={() => setDrawer('sync')}>Review all {gmailCandidates.length} candidates</button>}
+            </section>}
             <div className="mobile-section-label">RECENT TRANSACTIONS</div>
             {tx.map((t, i) => <div className="card mobile-transaction-card texture-contour reveal" key={t.id} style={{ '--order': Math.min(i, 5) } as CSSProperties}>
               <span className="avatar">{t.merchant.charAt(0)}</span>
@@ -527,7 +635,7 @@ export default function App() {
         {gmailStatus?.last_error && <p className="gmail-error">{gmailStatus.last_error}</p>}
         {gmailScanSummary && <section className="gmail-scan-details" aria-label="Last Gmail scan diagnostics" aria-live="polite">
           <h3>Last scan diagnostics</h3>
-          <p className="gmail-help">{gmailScanSummary.scanned} scanned · {gmailScanSummary.skipped} skipped · {gmailScanSummary.pending_added} new candidates. These are parser outcomes, not verified transactions.</p>
+          <p className="gmail-help">{gmailScanSummary.scanned} scanned · {gmailScanSummary.skipped} skipped · {gmailScanSummary.pending_added} new candidates ({gmailScanSummary.income_candidates_added ?? 0} income, {gmailScanSummary.expense_candidates_added ?? 0} expense). These are parser outcomes, not verified transactions.</p>
           {Object.entries(gmailScanSummary.diagnostics ?? {}).sort((a,b) => b[1]-a[1]).map(([reason,count]) =>
             <div className="gmail-diagnostic-row" key={reason}>
               <span>{gmailDiagnosticLabels[reason] ?? 'Other unrecognized format'}</span>
@@ -539,24 +647,7 @@ export default function App() {
         <h3 className="gmail-subheading">Email candidates — confirm before recording</h3>
         <p className="gmail-help">Candidates are not verified bank transactions. Reports only update after confirmation.</p>
         <div className="gmail-candidates">
-          {gmailCandidates.map(candidate => <div className="gmail-candidate" key={candidate.id}>
-            <div className="gmail-candidate-summary">
-              <strong>{candidate.merchant}</strong><span>{candidate.date} · {candidate.method} · {candidate.kind}</span>
-              <b>{candidate.kind==='expense' ? '−' : '+'}{currency(candidate.amount)}</b>
-            </div>
-            <label>Category
-              <select value={gmailChoices[candidate.id] || (candidate.category !== 'Uncategorized' && categoryOptions.includes(candidate.category) ? candidate.category : candidate.kind==='income' ? 'Income' : '')}
-                onChange={e=>setGmailChoices(prev=>({...prev,[candidate.id]:e.target.value}))}
-                disabled={gmailBusy}>
-                <option value="" disabled>Select a category</option>
-                {categoryOptions.map(option=><option value={option} key={option}>{option}</option>)}
-              </select>
-            </label>
-            <div className="gmail-actions">
-              <button className="primary" disabled={gmailBusy || !(gmailChoices[candidate.id] || (candidate.category !== 'Uncategorized' && categoryOptions.includes(candidate.category)) || candidate.kind==='income')} onClick={()=>void gmailDecision(candidate.id,'approve')}>Confirm &amp; add</button>
-              <button className="secondary" disabled={gmailBusy} onClick={()=>void gmailDecision(candidate.id,'reject')}>Ignore</button>
-            </div>
-          </div>)}
+          {gmailCandidates.map(renderGmailCandidate)}
           {gmailCandidates.length===0 && <p className="gmail-help">No pending Gmail candidates.</p>}
         </div>
       </div>}

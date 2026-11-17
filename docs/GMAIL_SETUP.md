@@ -94,6 +94,32 @@ It never resets, deletes or re-adds approved/rejected candidates; email IDs rema
 deduplicated. The summary reports scanned, reprocessed, added, skipped and duplicates.
 Do not assume a successful scan proves all bank transactions are represented.
 
+## Unified review queue and category learning
+
+The **Transactions > Needs review** panel includes two distinct states:
+- Pending Gmail candidates are unverified and **not yet in the ledger**.
+  Confirm & add records exactly one transaction; Ignore rejects the candidate.
+- Recorded transactions marked for category review are already part of the ledger.
+  Changing their category does not record another transaction.
+
+The Overview review count includes both. A candidate may be visible in Data sources
+and Transactions simultaneously; these are two views of **the same candidate**,
+not duplicates.
+
+Suggestions are never automatic confirmation. An explicitly remembered merchant
+rule can suggest its category. Otherwise two or more previous confirmed transactions
+with the **same merchant, payment method and direction**, consistently categorized,
+may provide a suggestion. A conflicting history produces no suggestion. The user
+may override or leave a merchant-specific rule unsaved. Generic bank/payment channel
+names, including bare QRIS/Livin channel labels, are not learned as merchant identities.
+
+After each Gmail scan, the summary reports newly extracted income and expense
+candidates separately. Zero incoming candidates does NOT prove no money was received.
+Some incoming notices may have a different verified From sender or an unsupported
+format. To investigate missing deposits, inspect a redacted sample of the bank
+notification and verify its authenticated From address. Do not allowlist arbitrary
+unknown senders or infer transaction direction from the merchant name alone.
+
 ## 4. Review and confirm
 
 Review recipient, amount, date, transaction kind, method and category in the EMAIL IMPORT

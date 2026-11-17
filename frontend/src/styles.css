@@ -361,3 +361,17 @@
 .gmail-diagnostic-row{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;font-size:12px;line-height:1.5}
 .gmail-diagnostic-row span{color:var(--muted)}
 .gmail-diagnostic-row strong{font-variant-numeric:tabular-nums}
+
+/* Unified review inbox, Pennyglide */
+.queue-group+.queue-group{border-top:1px solid var(--subtle);margin-top:22px;padding-top:19px}
+.queue-group>h3{display:flex;justify-content:space-between;gap:12px;align-items:baseline;font-size:15px;color:var(--ink);margin:0}
+.queue-group>h3 span{color:var(--muted);font-size:12px;font-weight:600}
+.queue-group>.gmail-help{margin:7px 0 12px}
+.review-gmail-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:14px;margin-top:12px}
+.review-gmail-grid .gmail-candidate{min-width:0}
+.review-more{margin-top:13px}
+.gmail-candidate .candidate-provenance{font-size:12px;line-height:1.5;color:var(--muted);margin:0}
+.gmail-candidate label.gmail-remember-row{display:flex;flex-direction:row;align-items:flex-start;gap:9px;line-height:1.5}
+.gmail-remember-row input{flex:0 0 auto;width:16px;height:16px;margin:1px 0 0;accent-color:var(--blue,#3857ff)}
+.mobile-gmail-review{display:flex;flex-direction:column;gap:12px;margin:8px 0 20px}
+.mobile-gmail-review .gmail-candidate{width:100%}
