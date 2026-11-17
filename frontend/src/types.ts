@@ -25,4 +25,7 @@ export interface GmailCandidate {
   id: number; date: string; merchant: string; amount: number;
   kind: 'income' | 'expense'; method: string; category: string;
 }
-export interface GmailSyncSummary { scanned: number; reprocessed?: number; pending_added: number; skipped: number; duplicates: number; truncated: boolean }
+export interface GmailSyncSummary {
+  scanned: number; reprocessed?: number; pending_added: number; skipped: number;
+  duplicates: number; truncated: boolean; diagnostics?: Record<string, number>;
+}

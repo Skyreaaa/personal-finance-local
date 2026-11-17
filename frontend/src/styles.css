@@ -354,3 +354,10 @@
  .gmail-actions{display:grid;grid-template-columns:1fr 1fr}
  .gmail-actions>button{min-width:0;white-space:normal}
 }
+
+/* PII-free Gmail import diagnostics */
+.gmail-scan-details{display:flex;flex-direction:column;gap:10px;margin-top:12px;padding:12px 0;border-top:1px solid var(--subtle);border-bottom:1px solid var(--subtle)}
+.gmail-scan-details h3{font-size:14px;margin:0}
+.gmail-diagnostic-row{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;font-size:12px;line-height:1.5}
+.gmail-diagnostic-row span{color:var(--muted)}
+.gmail-diagnostic-row strong{font-variant-numeric:tabular-nums}

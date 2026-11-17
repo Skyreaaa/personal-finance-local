@@ -76,27 +76,60 @@ fn numeric_rupiah(field_value:&str)->Option<i64>{
     let raw=re.captures(field_value)?.get(1)?.as_str();
     parse_idr_amount(raw)
 }
-pub fn parse_mandiri(subject:&str,text:&str)->Option<(ParsedNotification,Option<String>)>{
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ParseIssue {
+    UnsupportedStatus,
+    UnsupportedFormat,
+    MissingMerchant,
+    InvalidMerchant,
+    MissingAmount,
+}
+impl ParseIssue {
+    pub fn code(self)->&'static str {
+        match self {
+            Self::UnsupportedStatus=>"unsupported_status",
+            Self::UnsupportedFormat=>"unsupported_format",
+            Self::MissingMerchant=>"missing_merchant",
+            Self::InvalidMerchant=>"invalid_merchant",
+            Self::MissingAmount=>"missing_amount",
+        }
+    }
+    pub fn priority(self)->u8 {
+        match self {
+            Self::UnsupportedStatus=>1,
+            Self::UnsupportedFormat=>2,
+            Self::MissingMerchant=>3,
+            Self::InvalidMerchant=>4,
+            Self::MissingAmount=>5,
+        }
+    }
+}
+/// Returns only fixed diagnostic codes; no subject, merchant, amount or email body.
+pub fn parse_mandiri_diagnosed(subject:&str,text:&str)->Result<(ParsedNotification,Option<String>),ParseIssue>{
     let subj=subject.to_lowercase();
     let normalized=text.replace('\r',"\n").replace('\u{a0}'," ");
     let lines=normalized.lines().map(str::trim).filter(|s|!s.is_empty()).collect::<Vec<_>>();
     let lower=normalized.to_lowercase();
     // Trust is established separately by the verified From-address allowlist.
     // Marketing notices or transfers with ambiguous status must not enter the ledger.
-    if !subj.contains("berhasil") && !lower.contains("pembayaran berhasil"){return None}
+    if !subj.contains("berhasil") && !lower.contains("pembayaran berhasil"){return Err(ParseIssue::UnsupportedStatus)}
     let qris=(subj.contains("pembayaran") && (lower.contains("dengan qr")||lower.contains("qris")))
         ||subj.contains("qris");
     let transfer=subj.contains("transfer") && (subj.contains("berhasil")||lower.contains("berhasil"));
-    if !qris&&!transfer{return None}
-    let merchant=field(&lines,&["Nama Penerima","Penerima","Nama Merchant","Merchant","Tujuan Transfer"])?;
+    if !qris&&!transfer{return Err(ParseIssue::UnsupportedFormat)}
+    let merchant=field(&lines,&["Nama Penerima","Penerima","Nama Merchant","Merchant","Tujuan Transfer"])
+        .ok_or(ParseIssue::MissingMerchant)?;
     let merchant=merchant.trim();
     if !(2..=130).contains(&merchant.chars().count()) ||
         merchant.chars().all(|c|c.is_ascii_digit()) ||
         merchant.to_lowercase().starts_with("no.") ||
-        Regex::new(r"[0-9]{8,}").ok()?.is_match(merchant){return None}
+        Regex::new(r"[0-9]{8,}").map_err(|_|ParseIssue::InvalidMerchant)?.is_match(merchant){
+        return Err(ParseIssue::InvalidMerchant)
+    }
     let amount_text=field(&lines,&["Nominal Transaksi","Nominal Transfer","Jumlah Transfer",
-        "Jumlah Pembayaran","Total Pembayaran","Nominal","Jumlah"])?;
-    let amount=numeric_rupiah(&amount_text)?;
+        "Jumlah Pembayaran","Total Pembayaran","Nominal","Jumlah"])
+        .ok_or(ParseIssue::MissingAmount)?;
+    let amount=numeric_rupiah(&amount_text).ok_or(ParseIssue::MissingAmount)?;
     let date=field(&lines,&["Tanggal Transaksi","Tanggal"]).and_then(|text|{
         ["%d %b %Y","%d %B %Y","%d-%m-%Y","%Y-%m-%d"]
             .iter().find_map(|fmt|NaiveDate::parse_from_str(text.trim(),fmt).ok())
@@ -114,7 +147,10 @@ pub fn parse_mandiri(subject:&str,text:&str)->Option<(ParsedNotification,Option<
         needs_review:true,
         description:"Unverified Gmail candidate; user confirmation required".into(),
     };
-    Some((parsed,date))
+    Ok((parsed,date))
+}
+pub fn parse_mandiri(subject:&str,text:&str)->Option<(ParsedNotification,Option<String>)>{
+    parse_mandiri_diagnosed(subject,text).ok()
 }
 #[cfg(test)]
 mod tests{
@@ -123,6 +159,14 @@ mod tests{
     use serde_json::json;
     fn mime(mime:&str,body:&str)->Value{
         json!({"payload":{"mimeType":mime,"body":{"data":URL_SAFE_NO_PAD.encode(body)}}})
+    }
+    #[test]
+    fn parser_reasons_are_fixed_and_never_include_pii(){
+        assert_eq!(parse_mandiri_diagnosed("Promo","Penerima\nTOKO\nNominal\nRp 3.000,00").err().expect("synthetic sample should fail"),ParseIssue::UnsupportedStatus);
+        assert_eq!(parse_mandiri_diagnosed("Pembayaran Berhasil","Penerima\nTOKO\nNominal\nRp 3.000,00").err().expect("synthetic sample should fail"),ParseIssue::UnsupportedFormat);
+        assert_eq!(parse_mandiri_diagnosed("Pembayaran Berhasil","dengan QR\nNominal Transaksi\nRp 3.000,00").err().expect("synthetic sample should fail"),ParseIssue::MissingMerchant);
+        assert_eq!(parse_mandiri_diagnosed("Pembayaran Berhasil","dengan QR\nPenerima\nTOKO\nNominal Transaksi\nRp 3.000,50").err().expect("synthetic sample should fail"),ParseIssue::MissingAmount);
+        assert_eq!(ParseIssue::InvalidMerchant.code(),"invalid_merchant");
     }
     #[test]
     fn qris_html_table_parses_nominal_date_and_parking_suggestion(){

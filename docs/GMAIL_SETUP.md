@@ -74,6 +74,13 @@ have authorized Gmail and configured real sender addresses; there is no first-ru
 background scan before consent. It scans up to 500 recent matching messages per run
 and returns a truncated warning if the limit is reached. Normal scans cover the last 90 days.
 
+After any scan, Data sources shows a privacy-safe breakdown of why emails were skipped:
+sender mismatch, unavailable text/HTML body, unrecognized success status,
+unsupported transaction type, missing/invalid recipient or missing/ambiguous amount.
+Only counts and predefined reason labels are returned; raw email content is never
+included in diagnostics. If all messages are skipped, inspect those counts before
+adjusting parser rules. Do not guess that a skipped message is a non-transaction.
+
 If old bank emails show as duplicates but there are no candidates, choose
 **Reprocess last 7 days** in Data sources. This explicit action reads up to 500 matching
 emails in the last seven days again, including messages an older parser marked seen.

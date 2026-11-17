@@ -7,11 +7,21 @@ import {
   Sun, Target, X,
 } from 'lucide-react';
 import { api } from './api';
-import type { Dashboard, Drawer, GmailCandidate, GmailStatus, Goal, Page, Report, Scenario, Simulation, Transaction } from './types';
+import type { Dashboard, Drawer, GmailCandidate, GmailStatus, GmailSyncSummary, Goal, Page, Report, Scenario, Simulation, Transaction } from './types';
 
 const currency = (n: number) => `Rp ${new Intl.NumberFormat('id-ID', { maximumFractionDigits: 0 }).format(n)}`;
 const compact = (n: number) => n >= 1_000_000 ? `Rp ${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}m` : currency(n);
 const monthLabel = (value: string) => /^\d{4}-\d{2}$/.test(value) ? new Intl.DateTimeFormat('en-US', { month: 'short' }).format(new Date(Number(value.slice(0, 4)), Number(value.slice(5)) - 1, 1)).toUpperCase() : value.slice(0, 3).toUpperCase();
+const gmailDiagnosticLabels: Record<string, string> = {
+  sender_mismatch: 'Sender did not match the verified allowlist',
+  missing_mime_body: 'No readable email text or HTML body',
+  unsupported_status: 'Success status not recognized',
+  unsupported_format: 'Notification type not yet supported',
+  missing_merchant: 'Recipient or merchant field not found',
+  invalid_merchant: 'Recipient contains an unsafe identifier',
+  missing_amount: 'Transaction amount missing or ambiguous',
+  invalid_message_id: 'Invalid Gmail message identifier',
+};
 const categoryOptions = ['Food & drinks', 'Groceries', 'Transport', 'Parking', 'Subscriptions', 'Membership', 'Shopping', 'Bills', 'Utilities', 'Income', 'Transfer', 'Other'];
 const nav: { page: Page; icon: typeof Home; short: string }[] = [
   { page: 'Dashboard', icon: Home, short: 'Home' },
@@ -118,6 +128,7 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [gmailStatus, setGmailStatus] = useState<GmailStatus | null>(null);
   const [gmailCandidates, setGmailCandidates] = useState<GmailCandidate[]>([]);
+  const [gmailScanSummary, setGmailScanSummary] = useState<GmailSyncSummary | null>(null);
   const [gmailChoices, setGmailChoices] = useState<Record<number, string>>({});
   const [gmailBusy, setGmailBusy] = useState(false);
   const [categorySavingId, setCategorySavingId] = useState<number | null>(null);
@@ -244,6 +255,7 @@ export default function App() {
     setGmailBusy(true);setError('');
     try {
       const result = reprocessWeek ? await api.gmailReprocessWeek() : await api.gmailSync();
+      setGmailScanSummary(result);
       await refreshGmail();
       setNotice('Gmail: ' + result.scanned + ' scanned, ' + (result.reprocessed ?? 0) +
         ' reprocessed, ' + result.pending_added + ' new candidates, ' +
@@ -497,6 +509,17 @@ export default function App() {
           {!gmailStatus.senders_configured && <p className="gmail-help">Add the actual bank sender address(es) to PENNYGLIDE_GMAIL_SENDERS in backend-rust/.env and restart Rust. Never guess a sender domain.</p>}
         </>}
         {gmailStatus?.last_error && <p className="gmail-error">{gmailStatus.last_error}</p>}
+        {gmailScanSummary && <section className="gmail-scan-details" aria-label="Last Gmail scan diagnostics" aria-live="polite">
+          <h3>Last scan diagnostics</h3>
+          <p className="gmail-help">{gmailScanSummary.scanned} scanned · {gmailScanSummary.skipped} skipped · {gmailScanSummary.pending_added} new candidates. These are parser outcomes, not verified transactions.</p>
+          {Object.entries(gmailScanSummary.diagnostics ?? {}).sort((a,b) => b[1]-a[1]).map(([reason,count]) =>
+            <div className="gmail-diagnostic-row" key={reason}>
+              <span>{gmailDiagnosticLabels[reason] ?? 'Other unrecognized format'}</span>
+              <strong>{count}</strong>
+            </div>
+          )}
+          {gmailScanSummary.skipped > 0 && <p className="gmail-help">A skipped email may still be a real transaction. No bank balance or report is updated automatically.</p>}
+        </section>}
         <h3 className="gmail-subheading">Email candidates — confirm before recording</h3>
         <p className="gmail-help">Candidates are not verified bank transactions. Reports only update after confirmation.</p>
         <div className="gmail-candidates">

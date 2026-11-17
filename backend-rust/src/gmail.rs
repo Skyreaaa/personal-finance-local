@@ -1,7 +1,7 @@
 //! Gmail OAuth / candidate import for a single-user, Windows local-first application.
 //! No mailbox bodies or OAuth tokens are stored in SQLite; tokens use Windows Credential Manager.
 use crate::{lock, invalid, not_found, ApiError, ApiResult, AppState};
-use crate::mandiri::{message_text_variants, parse_mandiri};
+use crate::mandiri::{message_text_variants, parse_mandiri_diagnosed, ParseIssue};
 use axum::{extract::{Path, Query, State}, http::StatusCode, response::Redirect, Json};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{TimeZone, Utc};
@@ -12,7 +12,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{env, sync::Arc, time::{Duration, Instant}};
+use std::{collections::BTreeMap, env, sync::Arc, time::{Duration, Instant}};
 use tokio::sync::{Mutex, Semaphore};
 use url::Url;
 
@@ -65,7 +65,32 @@ struct Profile {#[serde(rename="emailAddress")] email_address: Option<String>}
 #[derive(Deserialize)]
 pub struct ApproveInput {category: String}
 #[derive(Serialize)]
-pub struct SyncSummary { scanned: usize, reprocessed: usize, pending_added: usize, skipped: usize, duplicates: usize, truncated: bool }
+pub struct SyncSummary {
+    scanned:usize, reprocessed:usize, pending_added:usize, skipped:usize, duplicates:usize,
+    truncated:bool, diagnostics:BTreeMap<String,usize>,
+}
+impl SyncSummary {
+    fn skipped_for(&mut self, reason:&'static str) {
+        self.skipped+=1;
+        *self.diagnostics.entry(reason.to_owned()).or_insert(0)+=1;
+    }
+}
+/// Only returns a fixed diagnostic code, never original email contents.
+fn extract_candidate(subject:&str,message:&Value,trusted:bool)
+    ->Result<(crate::ParsedNotification,Option<String>),&'static str> {
+    if !trusted{return Err("sender_mismatch")}
+    let variants=message_text_variants(message);
+    if variants.is_empty(){return Err("missing_mime_body")}
+    let mut best=ParseIssue::UnsupportedStatus;
+    for variant in variants {
+        match parse_mandiri_diagnosed(subject,&variant) {
+            Ok(candidate)=>return Ok(candidate),
+            Err(reason) if reason.priority()>best.priority()=>best=reason,
+            Err(_)=>(),
+        }
+    }
+    Err(best.code())
+}
 fn problem(status: StatusCode, message: impl Into<String>) -> ApiError {ApiError(status,message.into())}
 fn ensure_personal_database(state:&AppState)->ApiResult<()>{
     let db=lock(state)?;
@@ -312,7 +337,10 @@ pub async fn sync_inner(state:&AppState, days:u16, reprocess:bool)->ApiResult<Sy
     let filters=state.gmail.senders.iter().map(|s|format!("from:{s}")).collect::<Vec<_>>().join(" ");
     let query=format!("{{{filters}}} newer_than:{days}d");
     let mut cursor:Option<String>=None;
-    let mut result=SyncSummary{scanned:0,reprocessed:0,pending_added:0,skipped:0,duplicates:0,truncated:false};
+    let mut result=SyncSummary{
+        scanned:0,reprocessed:0,pending_added:0,skipped:0,duplicates:0,truncated:false,
+        diagnostics:BTreeMap::new(),
+    };
     for page in 0..MAX_PAGES {
         let mut q=vec![("q",query.clone()),("maxResults",MAX_PER_PAGE.to_string())];
         if let Some(value)=&cursor{q.push(("pageToken",value.clone()))}
@@ -321,7 +349,7 @@ pub async fn sync_inner(state:&AppState, days:u16, reprocess:bool)->ApiResult<Sy
         let ids:MessageList=serde_json::from_value(listing)
             .map_err(|_|problem(StatusCode::BAD_GATEWAY,"Invalid Gmail message listing"))?;
         for item in ids.messages.unwrap_or_default() {
-            if item.id.len()>150 || !item.id.chars().all(|c|c.is_ascii_hexdigit()) {result.skipped+=1;continue}
+            if item.id.len()>150 || !item.id.chars().all(|c|c.is_ascii_hexdigit()) {result.skipped_for("invalid_message_id");continue}
             let (previous_status,candidate_exists)={
                 let db=lock(state)?;
                 let previous=db.query_row("SELECT status FROM gmail_seen WHERE email_id=?1",
@@ -341,9 +369,7 @@ pub async fn sync_inner(state:&AppState, days:u16, reprocess:bool)->ApiResult<Sy
             let sender=header(&full,"From").and_then(sender_from_header);
             let trusted=sender.as_deref().is_some_and(|s|state.gmail.senders.iter().any(|x|x==s));
             let subject=header(&full,"Subject").unwrap_or_default();
-            let parsed=if trusted{
-                message_text_variants(&full).iter().find_map(|body|parse_mandiri(subject,body))
-            }else{None};
+            let parsed=extract_candidate(subject,&full,trusted);
             let millis=full.get("internalDate").and_then(Value::as_str).and_then(|s|s.parse::<i64>().ok()).unwrap_or(0);
             let received_date=Utc.timestamp_millis_opt(millis).single()
                 .map(|d|d.with_timezone(&chrono::FixedOffset::east_opt(7*3600).expect("fixed offset")).date_naive().to_string())
@@ -353,14 +379,16 @@ pub async fn sync_inner(state:&AppState, days:u16, reprocess:bool)->ApiResult<Sy
                 // One transaction candidate at most per Gmail message, with no stored email body.
                 let tr=db.unchecked_transaction()?;
                 let mut stored_status=if trusted{"unparsed"}else{"sender_rejected"};
-                if let Some((p,date))=parsed{
-                    let day=date.unwrap_or(received_date);
+                if let Ok((p,date))=parsed.as_ref(){
+                    let day=date.clone().unwrap_or(received_date);
                     let added=tr.execute(
                         "INSERT OR IGNORE INTO gmail_candidates(email_id,date,merchant,amount,kind,method,category,status) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending')",
                         params![item.id,day,p.merchant,p.amount,p.kind,p.method,p.category])?;
                     if added>0{result.pending_added+=1}
                     stored_status="candidate";
-                }else{result.skipped+=1}
+                }else if let Err(reason)=parsed {
+                    result.skipped_for(reason);
+                }
                 tr.execute("INSERT INTO gmail_seen(email_id,status) VALUES(?1,?2)                     ON CONFLICT(email_id) DO UPDATE SET status=excluded.status",
                     params![item.id,stored_status])?;
                 tr.commit()?;
@@ -480,6 +508,28 @@ mod tests{
     fn from_header_matches_address_not_display_name(){
         assert_eq!(sender_from_header("Bank <Notify@Example.Com>"),Some("notify@example.com".into()));
         assert!(sender_from_header("Bank <bad> ").is_none());
+    }
+    #[test]
+    fn diagnostics_counters_are_fixed_and_total_matches_skipped(){
+        let mut summary=SyncSummary{scanned:0,reprocessed:0,pending_added:0,skipped:0,
+            duplicates:0,truncated:false,diagnostics:BTreeMap::new()};
+        summary.skipped_for("missing_mime_body");
+        summary.skipped_for("missing_amount");
+        summary.skipped_for("missing_amount");
+        assert_eq!(summary.skipped,3);
+        assert_eq!(summary.diagnostics.get("missing_amount"),Some(&2));
+        assert_eq!(summary.diagnostics.values().sum::<usize>(),summary.skipped);
+    }
+    #[test]
+    fn synthetic_gmail_mime_reports_sender_and_parse_failures_without_pii(){
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD,Engine as _};
+        let mail=serde_json::json!({"payload":{"mimeType":"text/html","body":{"data":
+            URL_SAFE_NO_PAD.encode("<p>Pembayaran Berhasil</p><p>dengan QR</p><p>Penerima</p><p>TOKO ANONIM</p>")
+        }}});
+        assert_eq!(extract_candidate("Pembayaran Berhasil",&mail,false).err(),Some("sender_mismatch"));
+        assert_eq!(extract_candidate("Pembayaran Berhasil",&mail,true).err(),Some("missing_amount"));
+        let empty=serde_json::json!({"payload":{"mimeType":"multipart/alternative","parts":[]}});
+        assert_eq!(extract_candidate("Pembayaran Berhasil",&empty,true).err(),Some("missing_mime_body"));
     }
     #[test]
     fn reprocess_never_duplicates_approved_or_rejected_transactions(){
