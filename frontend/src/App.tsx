@@ -726,7 +726,15 @@ export default function App() {
               {personalMode && <a href="/api/investments/report.xlsx" className="secondary">
                 <ArrowDownToLine size={16}/> Investments (.xlsx)
               </a>}
+              {personalMode && <a href="/api/backup/download" className="secondary" download>
+                <ArrowDownToLine size={16}/> Backup all local data (.sqlite3)
+              </a>}
             </div>
+            {personalMode && <p className="report-backup-warning">
+              Backup includes personal transactions, investment allocations and stored Gmail
+              import records. It is NOT encrypted. Keep the downloaded file private.
+              Google OAuth refresh tokens stored in Windows Credential Manager are not included.
+            </p>}
           </section>
           <div className="report-kpis"><button className="card reveal" onClick={() => setDrawer('cashflow')}><div className="kicker">INCOME</div><strong>{currency(totals.income)}</strong><small>{personalMode ? 'Personal records' : 'Demo records'}</small></button><button className="card reveal" style={{ '--order': 1 } as CSSProperties} onClick={() => setDrawer('cashflow')}><div className="kicker">EXPENSES</div><strong>{currency(totals.expense)}</strong><small>{personalMode ? 'Personal records' : 'Demo records'}</small></button><button className="card report-net texture-stack reveal" style={{ '--order': 2 } as CSSProperties} onClick={() => setDrawer('score')}><div className="kicker">NET CASH FLOW</div><strong>{currency(totals.income - totals.expense)}</strong><small>Not equal to bank account balance</small></button></div>
           <div className="report-main"><section className="card texture-grid reveal" style={{ '--order': 3 } as CSSProperties}><h2>Income and expenses</h2><p>Based only on transactions stored locally</p>{report?.months.map((m, i) => <div className="report-month" key={m.month}><strong>{m.month}</strong><div className="stacked-bar"><span className="income-bar" style={{ width: `${m.income / Math.max(m.income, m.expense, 1) * 100}%` }} /><span className="expense-bar" style={{ width: `${m.expense / Math.max(m.income, m.expense, 1) * 100}%` }} /></div><small>{currency(m.income)} in · {currency(m.expense)} out</small><span className="sr-only">Month {i + 1}</span></div>)}</section><section className="card texture-grain reveal" style={{ '--order': 4 } as CSSProperties}><h2>Spending breakdown</h2><p>Categories use your stored corrections</p><div className="category-list">{spendCategories.map(([name, amount]) => <div className="category-row" key={name}><div><span>{name}</span><span>{compact(amount)}</span></div><Progress value={amount / maxCategory * 100}/></div>)}</div></section></div>

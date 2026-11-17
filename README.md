@@ -76,11 +76,8 @@ Validation: the current Rust backend and React frontend passed automated unit/bu
 - Reports, internal financial wellness estimate (not a credit score), and real streak count based on recorded goal allocations.
 - Investments: selected Indonesian brokerage (default Ajaib), participant aliases, virtual capital ledger, exact buy/sell lot allocations, per-investor weighted-average cost basis and P/L, manually dated stock quotes (not live).
 - Investments corrections: latest-active trade or cash reversal with required reason, original record preserved, virtual balances recomputed and an audit worksheet in Excel; manual quotes keep a revision history.
-- Market data status: manual by default; optional OFF-by-default EOD
-  adapter for held IDX tickers. Enabling requires an API key and independent
-  verification of provider data rights. No live prices or real provider
-  payloads have been tested. See [INVESTMENTS_MARKET_DATA.md](docs/INVESTMENTS_MARKET_DATA.md).
-- Formal-style **Excel XLSX downloads** from Reports: separate personal finance workbook (5 sheets) and internal pooled investment report (10 sheets, including quote history and correction audit); neither is audited nor an official statement. See [INVESTMENTS_LEDGER.md](docs/INVESTMENTS_LEDGER.md).
+- Market data status: manual only. Automatic IDX/Ajaib live, delayed or EOD quotes require a licensed provider. See [INVESTMENTS_MARKET_DATA.md](docs/INVESTMENTS_MARKET_DATA.md).
+- Formal-style **Excel XLSX downloads** from Reports: separate personal finance workbook (5 sheets) and internal pooled investment report (9 sheets, including correction audit); neither is audited nor an official statement. See [INVESTMENTS_LEDGER.md](docs/INVESTMENTS_LEDGER.md).
 - Conservative **local sample-notification parser** and deduplication API, for testing using fictional email strings.
 
 ## NOT built or verified yet
@@ -182,3 +179,14 @@ To reset Python demo data: stop Python, delete `backend/data/pennyglide.sqlite3`
 ### Gmail integration
 
 The Rust feature branch uses Google OAuth read-only access with a Web Application client and a loopback callback registered as http://127.0.0.1:9998. It filters by verified Mandiri sender, polls every ~3 minutes while running, deduplicates Gmail message IDs, and marks ambiguous messages for review. Gmail API/OAuth requires internet and a Google Cloud OAuth client but **not** any Codex/OpenAI key. The integration is opt-in; it remains disconnected until Google consent is granted and a verified sender filter is configured. See `docs/GMAIL_SETUP.md` for local setup.
+
+## Private Alpha hardening
+
+The Rust API is intentionally loopback-only and now rejects untrusted
+browser Host/Origin requests. This guard is **not authentication**;
+do not expose the backend over a public tunnel. The personal workspace
+offers a consistent, plaintext SQLite backup in Reports and a safe
+restore-to-a-new-file CLI workflow. See
+[Private Alpha Hardening](docs/PRIVATE_ALPHA_HARDENING.md) for tests,
+backup instructions and public-release blockers.
+

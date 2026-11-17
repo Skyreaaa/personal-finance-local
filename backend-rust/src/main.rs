@@ -1,14 +1,16 @@
 //! Pennyglide local-first Rust API.
 //! Runs on loopback; Gmail integration is opt-in and requires user OAuth consent.
 mod gmail;
+mod backup_core;
 mod investments;
 mod investment_ledger;
 mod investment_market;
 mod finance_export;
 mod mandiri;
 use axum::{
-    extract::{Path, Query, State},
-    http::{header, Method, StatusCode},
+    extract::{Path, Query, Request, State},
+    http::{header, HeaderValue, Method, StatusCode},
+    middleware::{self,Next},
     response::{IntoResponse, Response},
     routing::{get, patch, post},
     Json, Router,
@@ -25,6 +27,63 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tower_http::cors::CorsLayer;
+
+#[derive(Clone,Copy)]
+struct LocalGuardConfig { api_port:u16 }
+
+fn permitted_local_host(host:&str,api_port:u16)->bool{
+    let host=host.to_ascii_lowercase();
+    ["127.0.0.1","localhost"].iter().any(|name|{
+        host==format!("{name}:{api_port}") ||
+        host==format!("{name}:9999")
+    })
+}
+fn permitted_local_origin(origin:&str,api_port:u16)->bool{
+    ["127.0.0.1","localhost"].iter().any(|name|{
+        origin==format!("http://{name}:{api_port}") ||
+        origin==format!("http://{name}:9999")
+    })
+}
+fn permitted_local_request(
+    request:&Request,api_port:u16
+)->bool{
+    let headers=request.headers();
+    let host=headers.get(header::HOST).and_then(|v|v.to_str().ok())
+        .unwrap_or("");
+    if !permitted_local_host(host,api_port){return false}
+    let origin=headers.get(header::ORIGIN).and_then(|v|v.to_str().ok());
+    if origin.is_some_and(|value|!permitted_local_origin(value,api_port)){
+        return false
+    }
+    let cross_site=headers.get("sec-fetch-site").and_then(|v|v.to_str().ok())
+        .is_some_and(|value|value.eq_ignore_ascii_case("cross-site"));
+    if cross_site{
+        // Google OAuth returns through a cross-site browser navigation.
+        // Its callback continues to validate the OAuth state independently.
+        // This exception is GET-only, with no Origin header.
+        return origin.is_none() && request.method()==Method::GET &&
+          (request.uri().path()=="/api/gmail/callback" || request.uri().path()=="/");
+    }
+    true
+}
+async fn guard_local_browser(
+    State(config):State<LocalGuardConfig>,
+    request:Request,next:Next
+)->Response{
+    if !permitted_local_request(&request,config.api_port){
+        return (StatusCode::FORBIDDEN,Json(json!({
+            "detail":"Pennyglide API is restricted to its local application origin"
+        }))).into_response()
+    }
+    let mut response=next.run(request).await;
+    response.headers_mut().insert(header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"));
+    response.headers_mut().insert("x-content-type-options",
+        HeaderValue::from_static("nosniff"));
+    response.headers_mut().insert("referrer-policy",
+        HeaderValue::from_static("no-referrer"));
+    response
+}
 
 #[derive(Clone)]
 struct AppState {
@@ -52,6 +111,56 @@ fn not_found(msg: &str) -> ApiError { ApiError(StatusCode::NOT_FOUND, msg.into()
 fn lock(s: &AppState) -> ApiResult<std::sync::MutexGuard<'_, Connection>> {
     s.conn.lock().map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Database lock poisoned".into()))
 }
+
+async fn download_private_backup(State(s):State<AppState>)->ApiResult<Response>{
+    let bytes={
+        let db=lock(&s)?;
+        if setting(&db,"data_mode")?.as_deref()!=Some("personal"){
+            return Err(ApiError(StatusCode::CONFLICT,
+                "Save private database backups only from your personal workspace".into()))
+        }
+        backup_core::snapshot_bytes(&db).map_err(|error|{
+            eprintln!("local SQLite snapshot failed: {error}");
+            ApiError(StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not create a verified SQLite backup".into())
+        })?
+    };
+    let filename=format!("Pennyglide_Private_Backup_{}.sqlite3",
+        Utc::now().format("%Y%m%d_%H%M%S"));
+    let mut response=(StatusCode::OK,bytes).into_response();
+    let headers=response.headers_mut();
+    headers.insert(header::CONTENT_TYPE,HeaderValue::from_static("application/vnd.sqlite3"));
+    headers.insert(header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+          .map_err(|_|ApiError(StatusCode::INTERNAL_SERVER_ERROR,
+              "Could not generate backup filename".into()))?);
+    headers.insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+fn handle_backup_maintenance()->Result<bool,Box<dyn std::error::Error>>{
+    let args=std::env::args().skip(1).collect::<Vec<_>>();
+    match args.as_slice(){
+        [command,path] if command=="--verify-backup"=>{
+            let report=backup_core::verify_backup(std::path::Path::new(path))?;
+            println!("Verified Pennyglide {} backup: {} transactions, {} goals, {} investors, {} trade records.",
+                report.mode,report.transaction_count,report.goal_count,
+                report.investor_count,report.recorded_trade_count);
+            println!("This file is unencrypted. Keep it in a private, secure location.");
+            Ok(true)
+        },
+        [command,source,destination] if command=="--restore-backup-to-new"=>{
+            let restored=backup_core::restore_to_new_file(
+                std::path::Path::new(source),std::path::Path::new(destination))?;
+            println!("RESTORED a separate {} database at {} ({} transactions, {} investor records).",
+                restored.mode,destination,restored.transaction_count,restored.investor_count);
+            println!("Your existing Pennyglide database has NOT been modified.");
+            Ok(true)
+        },
+        []=>Ok(false),
+        _=>Err("Invalid maintenance argument. Use --verify-backup <file> or --restore-backup-to-new <backup-file> <new-db-file>.".into())
+    }
+}
+
 
 #[derive(Serialize, Clone)]
 struct Transaction {
@@ -495,6 +604,7 @@ fn initialize(db:&Connection) -> rusqlite::Result<()> {
 async fn main() -> Result<(),Box<dyn std::error::Error>> {
     // Local-only .env settings are not tracked by Git.
     dotenvy::dotenv().ok();
+    if handle_backup_maintenance()?{return Ok(())}
     let path=std::env::var("PENNYGLIDE_DB_PATH")
         .map(PathBuf::from).unwrap_or_else(|_|PathBuf::from("data/pennyglide.sqlite3"));
     if let Some(parent)=path.parent(){std::fs::create_dir_all(parent)?;}
@@ -503,6 +613,9 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
     let state=AppState{conn:Arc::new(Mutex::new(connection)),gmail:gmail::GmailService::new()?};
     gmail::spawn_poll(state.clone());
     investment_market::spawn_eod_poll(state.clone());
+    let port=std::env::var("PENNYGLIDE_API_PORT").ok()
+        .and_then(|value|value.parse::<u16>().ok())
+        .filter(|value|*value>=1024).unwrap_or(9998);
     let cors=CorsLayer::new()
         .allow_origin(["http://127.0.0.1:9999".parse::<axum::http::HeaderValue>()?, "http://localhost:9999".parse::<axum::http::HeaderValue>()?])
         .allow_methods([Method::GET,Method::POST,Method::PATCH])
@@ -531,6 +644,7 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         .route("/api/simulator",get(simulator))
         .route("/api/reports",get(reports))
         .route("/api/reports/export.xlsx",get(finance_export::export))
+        .route("/api/backup/download",get(download_private_backup))
         .route("/api/notifications/demo",post(demo_notification))
         .route("/api/gmail/status",get(gmail::status))
         .route("/api/gmail/connect",post(gmail::connect))
@@ -541,12 +655,11 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         .route("/api/gmail/candidates",get(gmail::candidates))
         .route("/api/gmail/candidates/{id}/approve",post(gmail::approve))
         .route("/api/gmail/candidates/{id}/reject",post(gmail::reject))
-        .layer(cors).with_state(state);
-    // Loopback-only optional port override for isolated automated tests.
-    // Normal Pennyglide always uses 9998; the frontend proxy expects 9998.
-    let port=std::env::var("PENNYGLIDE_API_PORT").ok()
-        .and_then(|value|value.parse::<u16>().ok())
-        .filter(|value|*value>=1024).unwrap_or(9998);
+        .layer(cors)
+        .layer(middleware::from_fn_with_state(
+            LocalGuardConfig{api_port:port},guard_local_browser))
+        .with_state(state);
+    // Loopback-only; the fixed Vite dev proxy uses port 9999.
     let addr=SocketAddr::from(([127,0,0,1],port));
     let listener=tokio::net::TcpListener::bind(addr).await?;
     println!("Pennyglide Rust API at http://{addr} (local-first; Gmail opt-in)");
@@ -556,6 +669,115 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_host_guard_rejects_dns_rebinding_and_unknown_origins(){
+        assert!(permitted_local_host("127.0.0.1:9998",9998));
+        assert!(permitted_local_host("localhost:9999",9998));
+        assert!(permitted_local_origin("http://localhost:9999",9998));
+        assert!(!permitted_local_host("attacker.example:9998",9998));
+        assert!(!permitted_local_host("127.0.0.1.evil.com:9998",9998));
+        assert!(!permitted_local_host("0.0.0.0:9998",9998));
+        assert!(!permitted_local_origin("https://localhost:9999",9998));
+        assert!(!permitted_local_origin("http://evil.example",9998));
+    }
+    #[test]
+    fn local_guard_allows_oauth_redirect_but_blocks_cross_site_api(){
+        let local=Request::builder().uri("/api/dashboard")
+            .header(header::HOST,"127.0.0.1:9999")
+            .header(header::ORIGIN,"http://127.0.0.1:9999")
+            .body(axum::body::Body::empty()).unwrap();
+        assert!(permitted_local_request(&local,9998));
+        let malicious=Request::builder().uri("/api/dashboard")
+            .header(header::HOST,"127.0.0.1:9998")
+            .header("sec-fetch-site","cross-site")
+            .body(axum::body::Body::empty()).unwrap();
+        assert!(!permitted_local_request(&malicious,9998));
+        let callback=Request::builder().uri("/api/gmail/callback?code=test&state=test")
+            .method(Method::GET).header(header::HOST,"127.0.0.1:9998")
+            .header("sec-fetch-site","cross-site")
+            .body(axum::body::Body::empty()).unwrap();
+        assert!(permitted_local_request(&callback,9998));
+        let bad_callback=Request::builder().uri("/api/gmail/callback")
+            .method(Method::POST).header(header::HOST,"127.0.0.1:9998")
+            .header("sec-fetch-site","cross-site")
+            .body(axum::body::Body::empty()).unwrap();
+        assert!(!permitted_local_request(&bad_callback,9998));
+        let forged_origin=Request::builder().uri("/api/investments/ledger")
+            .method(Method::POST).header(header::HOST,"localhost:9998")
+            .header(header::ORIGIN,"https://evil.example")
+            .body(axum::body::Body::empty()).unwrap();
+        assert!(!permitted_local_request(&forged_origin,9998));
+    }
+    #[test]
+    fn backup_captures_wal_commits_and_cleans_up_private_temp_files(){
+        let dir=std::env::temp_dir().join(format!("pg-wal-test-{:016x}",rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let live_path=dir.join("live.sqlite3");
+        let backup_path=dir.join("out.sqlite3");
+        let conn=Connection::open(&live_path).unwrap();
+        initialize(&conn).unwrap();
+        conn.execute("UPDATE settings SET value='personal' WHERE key='data_mode'",[]).unwrap();
+        conn.pragma_update(None,"journal_mode","WAL").unwrap();
+        let writer=Connection::open(&live_path).unwrap();
+        writer.execute(
+            "INSERT INTO transactions(source_id,date,merchant,amount,kind,method,category,description)
+             VALUES('wal-committed-01','2026-11-17','WAL purchase',12345,'expense','Manual','Other','Committed WAL record')",
+            []).unwrap();
+        let bytes=backup_core::snapshot_bytes(&conn).unwrap();
+        let leftover=std::fs::read_dir(&dir).unwrap().filter_map(Result::ok)
+            .filter(|entry|entry.file_name().to_string_lossy().contains(".pennyglide-export-"))
+            .count();
+        assert_eq!(leftover,0,"Online backup should remove its plaintext temporary file");
+        std::fs::write(&backup_path,&bytes).unwrap();
+        let check=backup_core::verify_backup(&backup_path).unwrap();
+        assert_eq!(check.transaction_count,14);
+        drop(writer);drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn invalid_backup_file_cannot_be_restored(){
+        let dir=std::env::temp_dir().join(format!("pg-invalid-test-{:016x}",rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source=dir.join("malformed.sqlite3");
+        let dest=dir.join("must-not-create.sqlite3");
+        std::fs::write(&source,b"this is not a valid SQLite database").unwrap();
+        assert!(backup_core::verify_backup(&source).is_err());
+        assert!(backup_core::restore_to_new_file(&source,&dest).is_err());
+        assert!(!dest.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn consistent_sqlite_snapshot_and_offline_restore_are_verified(){
+        let db=Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        db.execute("UPDATE settings SET value='personal' WHERE key='data_mode'",[]).unwrap();
+        db.execute("INSERT INTO transactions
+            (source_id,date,merchant,amount,kind,method,category,needs_review,description)
+            VALUES('private-test-001','2026-11-10','Private data',80000,'expense',
+                   'Manual','Other',0,'Must survive backup')",[]).unwrap();
+        db.execute("INSERT INTO investment_participants(name,created_at)
+                    VALUES('Investor A','2026-11-17')",[]).unwrap();
+        let bytes=backup_core::snapshot_bytes(&db).unwrap();
+        assert!(bytes.starts_with(b"SQLite format 3"));
+        let folder=std::env::temp_dir().join(format!("pg-restore-test-{:016x}",rand::random::<u64>()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let source=folder.join("backup.sqlite3");
+        let recovered=folder.join("recovered.sqlite3");
+        std::fs::write(&source,&bytes).unwrap();
+        let summary=backup_core::verify_backup(&source).unwrap();
+        assert_eq!(summary.mode,"personal");
+        assert_eq!(summary.investor_count,1);
+        assert_eq!(summary.transaction_count,14); // 13 demo fixtures + 1 synthetic row.
+        let restored=backup_core::restore_to_new_file(&source,&recovered).unwrap();
+        assert_eq!(restored.investor_count,1);
+        assert!(backup_core::restore_to_new_file(&source,&recovered).is_err());
+        let read=Connection::open(&recovered).unwrap();
+        let amount:i64=read.query_row("SELECT amount FROM transactions
+            WHERE source_id='private-test-001'",[],|r|r.get(0)).unwrap();
+        assert_eq!(amount,80000);
+        drop(read);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
     #[test]
     fn purchase_projection_handles_zero_surplus(){assert_eq!(months_needed(1200,0),None);assert_eq!(months_needed(1200,400),Some(3));assert_eq!(months_needed(0,0),Some(0));}
     #[test]
