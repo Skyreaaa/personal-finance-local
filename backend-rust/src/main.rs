@@ -194,7 +194,7 @@ struct MoneyState {
     anchor_date: Option<String>,
     reserved: i64, available: i64, unfunded: i64, last_verified: Option<String>,
 }
-#[derive(Serialize)]
+#[derive(Serialize,Clone,Copy,Default,Debug,PartialEq,Eq)]
 struct Totals { income: i64, expense: i64 }
 
 fn setting(db: &Connection, key: &str) -> ApiResult<Option<String>> {
@@ -259,6 +259,60 @@ fn totals(txs: &[Transaction]) -> Totals {
         expense: txs.iter().filter(|t|t.kind=="expense").map(|t|t.amount).sum(),
     }
 }
+
+// Budget reports are based on recorded transactions, never Gmail suggestions.
+// Explicit transfers and investment movements must not masquerade as spending.
+fn is_non_budget_category(t:&Transaction)->bool{
+    matches!(t.category.trim().to_ascii_lowercase().as_str(),
+        "transfer"|"investment"|"investments")
+}
+fn month_key(day:NaiveDate)->String{
+    format!("{:04}-{:02}",day.year(),day.month())
+}
+fn recorded_month(txs:&[Transaction],month:&str,budget_only:bool)->Totals{
+    let prefix=format!("{month}-");
+    let mut t=Totals::default();
+    for tx in txs.iter().filter(|tx|tx.date.starts_with(prefix.as_str()) && tx.amount>0
+        && (!budget_only || !is_non_budget_category(tx))){
+        if tx.kind=="income"{t.income=t.income.saturating_add(tx.amount);}
+        else if tx.kind=="expense"{t.expense=t.expense.saturating_add(tx.amount);}
+    }
+    t
+}
+// Preserve the first-version score formula, but calculate from the current
+// month's eligible, recorded income and spending, rather than all-time cashflow.
+fn wellness_score(t:Totals)->Option<i64>{
+    if t.income<=0{return None}
+    let saved_ratio=t.income.saturating_sub(t.expense).max(0) as f64/t.income as f64;
+    Some((40.0+saved_ratio.min(1.0)*65.0).round().min(100.0) as i64)
+}
+// Require at least two prior completed calendar months with recorded income
+// and expenses. A month in progress is never annualized or treated as full.
+// A current-month deficit overrides any optimistic historical surplus.
+fn projected_capacity(txs:&[Transaction],today:NaiveDate)->(i64,&'static str,usize){
+    let current=recorded_month(txs,&month_key(today),true);
+    if current.expense>current.income{
+        return (0,"current_month_deficit",0)
+    }
+    let mut first=NaiveDate::from_ymd_opt(today.year(),today.month(),1)
+        .expect("valid calendar month");
+    let mut historical=Vec::<i64>::new();
+    for _ in 0..3{
+        let previous=first.pred_opt().expect("valid previous day");
+        first=NaiveDate::from_ymd_opt(previous.year(),previous.month(),1)
+            .expect("valid previous month");
+        let month=recorded_month(txs,&month_key(first),true);
+        if month.income>0 && month.expense>0{
+            historical.push(month.income.saturating_sub(month.expense));
+        }
+    }
+    if historical.len()<2{
+        return (0,"insufficient_history",historical.len())
+    }
+    let net=historical.iter().copied().fold(0i64,i64::saturating_add);
+    ((net/historical.len() as i64).max(0),"completed_months_average",historical.len())
+}
+
 fn streak(db: &Connection) -> ApiResult<i64> {
     let mut stmt = db.prepare("SELECT timestamp FROM allocations")?;
     let recorded = stmt.query_map([], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -299,9 +353,20 @@ async fn dashboard(State(s):State<AppState>) -> ApiResult<Json<Value>> {
     let txs=transactions(&db)?;
     let t=totals(&txs);
     let (categories,methods)=breakdown(&txs);
-    let score=if t.income>0 {
-        Some((40.0 + (t.income.saturating_sub(t.expense).max(0) as f64 / t.income as f64).min(1.0)*65.0).round().min(100.0) as i64)
-    } else { None };
+    let period=month_key(chrono::Local::now().date_naive());
+    let current_month=recorded_month(&txs,&period,false);
+    let eligible_month=recorded_month(&txs,&period,true);
+    let score=wellness_score(eligible_month);
+    let period_prefix=format!("{period}-");
+    let excluded=txs.iter().filter(|tx|tx.date.starts_with(period_prefix.as_str())
+        && is_non_budget_category(tx)).count();
+    let score_reason=if eligible_month.income<=0{
+        "No recorded eligible income this month"
+    }else if eligible_month.expense>eligible_month.income{
+        "Spending exceeds recorded income; the current formula floors the score at 40"
+    }else{
+        "Calculated from current-month recorded surplus"
+    };
     let recorded_review_count=txs.iter().filter(|t|t.needs_review!=0).count();
     let (gmail_pending,gmail_income_pending):(i64,i64)=db.query_row(
         "SELECT COUNT(*), COALESCE(SUM(CASE WHEN kind='income' THEN 1 ELSE 0 END),0)          FROM gmail_candidates WHERE status='pending'",[],
@@ -309,8 +374,16 @@ async fn dashboard(State(s):State<AppState>) -> ApiResult<Json<Value>> {
     let review_count=recorded_review_count+gmail_pending.max(0) as usize;
     let data_mode=setting(&db,"data_mode")?.unwrap_or_else(||"demo".into());
     Ok(Json(json!({
-        "data_mode":data_mode,"balance":money_state(&db)?,"totals":t,"score":score,
-        "score_disclaimer":"Internal estimate, not a credit score",
+        "data_mode":data_mode,"balance":money_state(&db)?,"totals":t,
+        "month_to_date":current_month,"score":score,
+        "score_details":{
+            "period":period,"income":eligible_month.income,"expense":eligible_month.expense,
+            "net":eligible_month.income.saturating_sub(eligible_month.expense),
+            "excluded_transactions":excluded,
+            "formula":"min(100, round(40 + 65 * clamp(max(0, net) / income, 0, 1)))",
+            "reason":score_reason,
+        },
+        "score_disclaimer":"Internal estimate from recorded current-month transactions; not a credit score",
         "goals":goals(&db)?,"streak_weeks":streak(&db)?,
         "review_count":review_count,
         "review_breakdown":{"recorded":recorded_review_count,"gmail_pending":gmail_pending,"gmail_income_pending":gmail_income_pending},
@@ -438,25 +511,46 @@ async fn reconcile(State(s):State<AppState>,Json(p):Json<BalanceUpdate>) -> ApiR
     Ok(Json(money_state(&db)?))
 }
 #[derive(Deserialize)]
-struct SimulatorQuery {price:i64,saved:Option<i64>,monthly:Option<i64>}
+struct SimulatorQuery {price:i64,saved:Option<i64>,monthly:Option<i64>,target_months:Option<i64>}
 fn months_needed(needed:i64,monthly:i64)->Option<i64>{
-    if needed<=0 {Some(0)} else if monthly<=0 {None} else {Some((needed+monthly-1)/monthly)}
+    if needed<=0 {Some(0)} else if monthly<=0 {None} else {Some((needed-1)/monthly+1)}
 }
 async fn simulator(State(s):State<AppState>,Query(p):Query<SimulatorQuery>) -> ApiResult<Json<Value>> {
     if p.price<=0 || p.price>1_000_000_000_000 {return Err(invalid("Invalid purchase price"))}
     let saved=p.saved.unwrap_or(0);
-    if saved<0{return Err(invalid("Saved cannot be negative"))}
-    if p.monthly.is_some_and(|x|x<0){return Err(invalid("Monthly capacity cannot be negative"))}
-    let db=lock(&s)?;let t=totals(&transactions(&db)?);
-    let monthly=p.monthly.unwrap_or(t.income.saturating_sub(t.expense).max(0));
+    if saved<0||saved>1_000_000_000_000{return Err(invalid("Saved must be between zero and one trillion rupiah"))}
+    if p.monthly.is_some_and(|x|x<0||x>1_000_000_000_000){
+        return Err(invalid("Monthly planned contribution must be between zero and one trillion rupiah"))
+    }
+    let horizon=p.target_months.unwrap_or(6);
+    if !(1..=120).contains(&horizon){return Err(invalid("Target months must be 1 to 120"))}
+    let db=lock(&s)?;
+    let txs=transactions(&db)?;
+    let today=chrono::Local::now().date_naive();
+    let current=recorded_month(&txs,&month_key(today),true);
+    let (historical,basis,history_count)=projected_capacity(&txs,today);
+    let monthly=p.monthly.unwrap_or(historical);
+    let actual_basis=if p.monthly.is_some(){"manual_contribution"}else{basis};
     let needed=p.price.saturating_sub(saved).max(0);
+    let required=months_needed(needed,horizon).unwrap_or(0);
+    let explanation=match actual_basis{
+        "manual_contribution"=>"User-entered monthly plan; not derived from transactions.",
+        "current_month_deficit"=>"Recorded spending exceeds income this month. Capacity is zero; partial-month activity is not treated as a full-month forecast.",
+        "insufficient_history"=>"Fewer than two completed months contain both recorded income and expenses. Capacity is not assumed from the unfinished current month.",
+        _=>"Average net cash flow of recorded eligible transactions in two or three completed calendar months. Coverage may still be incomplete.",
+    };
     let scenarios=[
         ("Conservative",(monthly as f64 * 0.7) as i64),
         ("Realistic",monthly),
         ("Optimistic",(monthly as f64*1.2) as i64),
     ].into_iter().map(|(label,rate)|json!({"label":label,"monthly":rate,"months":months_needed(needed,rate)})).collect::<Vec<_>>();
     Ok(Json(json!({"price":p.price,"saved":saved,"needed":needed,"monthly_capacity":monthly,
-      "scenarios":scenarios,"disclaimer":"Illustrative only; incomplete emails or irregular income can invalidate projections."})))
+      "target_months":horizon,"required_monthly":required,
+      "monthly_shortfall":required.saturating_sub(monthly).max(0),
+      "capacity_basis":actual_basis,"capacity_explanation":explanation,
+      "completed_months_used":history_count,"month_to_date":current,
+      "scenarios":scenarios,
+      "disclaimer":"Planning estimate only. Historical months may have missing transactions; November is not treated as a complete month. No money is moved."})))
 }
 async fn reports(State(s):State<AppState>) -> ApiResult<Json<Value>> {
     let db=lock(&s)?;let txs=transactions(&db)?;
@@ -911,6 +1005,45 @@ mod tests {
         assert_eq!(state.net_change,170_000);
         assert_eq!(state.estimated_balance,1_370_000);
         assert_eq!(state.available,1_370_000);
+    }
+
+    fn sample_finance_tx(day:&str,kind:&str,amount:i64,category:&str)->Transaction{
+        Transaction{id:1,source_id:"test".into(),date:day.into(),merchant:"Test".into(),
+            amount,kind:kind.into(),method:"Manual".into(),category:category.into(),
+            needs_review:0,description:String::new()}
+    }
+    #[test]
+    fn wellness_uses_november_only_and_keeps_audited_floor(){
+        let txs=vec![
+            sample_finance_tx("2026-11-01","income",1_760_000,"Income"),
+            sample_finance_tx("2026-11-17","expense",4_793_701,"Groceries"),
+            sample_finance_tx("2026-10-22","income",12_000_000,"Income"),
+            sample_finance_tx("2026-11-16","expense",500_000,"Transfer"),
+            sample_finance_tx("2026-11-16","expense",200_000,"Investment"),
+        ];
+        let t=recorded_month(&txs,"2026-11",true);
+        assert_eq!(t,Totals{income:1_760_000,expense:4_793_701});
+        assert_eq!(wellness_score(t),Some(40));
+        assert_eq!(recorded_month(&txs,"2026-11",false).expense,5_493_701);
+        assert_eq!(wellness_score(Totals{income:0,expense:42}),None);
+    }
+    #[test]
+    fn simulator_does_not_extrapolate_an_unfinished_month(){
+        let current=NaiveDate::from_ymd_opt(2026,11,17).unwrap();
+        let mut txs=vec![
+            sample_finance_tx("2026-11-01","income",1_760_000,"Income"),
+            sample_finance_tx("2026-11-17","expense",4_793_701,"Other"),
+            sample_finance_tx("2026-10-01","income",5_000_000,"Income"),
+            sample_finance_tx("2026-10-30","expense",3_000_000,"Other"),
+            sample_finance_tx("2026-09-01","income",4_000_000,"Income"),
+            sample_finance_tx("2026-09-30","expense",3_000_000,"Other"),
+        ];
+        assert_eq!(projected_capacity(&txs,current).0,0);
+        txs.retain(|tx|!tx.date.starts_with("2026-11"));
+        assert_eq!(projected_capacity(&txs,current),(1_500_000,"completed_months_average",2));
+        assert_eq!(months_needed(3_033_701,0),None);
+        assert_eq!(months_needed(3_033_701,6),Some(505_617));
+        assert_eq!(months_needed(0,0),Some(0));
     }
     #[test]
     fn money_state_never_counts_same_reserved_money_twice(){let db=Connection::open_in_memory().unwrap();initialize(&db).unwrap();let s=money_state(&db).unwrap();assert_eq!(s.bank_balance,7_850_000);assert_eq!(s.reserved,1_850_000);assert_eq!(s.available,6_000_000);}

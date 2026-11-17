@@ -1,6 +1,7 @@
 import pytest
+from datetime import date
 from fastapi.testclient import TestClient
-from app.main import app
+from app.main import app, month_totals, projected_monthly_capacity, wellness_for_month
 
 
 @pytest.fixture
@@ -54,3 +55,29 @@ def test_purchase_simulation_and_parser_rejects_failed_transaction(client):
     assert r.json()["scenarios"][1]["months"] == 3
     failed = client.post("/api/notifications/demo", json={"source_id":"test-fail","subject":"Transaksi gagal", "body":"Rp 10.000"})
     assert failed.status_code == 422
+
+
+def test_november_wellness_uses_only_eligible_recorded_transactions():
+    rows = [
+        {"date": "2026-11-01", "kind": "income", "amount": 1_760_000, "category": "Income"},
+        {"date": "2026-11-17", "kind": "expense", "amount": 4_793_701, "category": "Other"},
+        {"date": "2026-11-17", "kind": "expense", "amount": 500_000, "category": "Transfer"},
+        {"date": "2026-10-15", "kind": "income", "amount": 10_000_000, "category": "Income"},
+    ]
+    eligible = month_totals(rows, "2026-11", budget_only=True)
+    assert eligible == {"income": 1_760_000, "expense": 4_793_701}
+    assert wellness_for_month(eligible) == 40
+    assert month_totals(rows, "2026-11")["expense"] == 5_293_701
+    assert projected_monthly_capacity(rows, date(2026, 11, 17))[0] == 0
+
+
+def test_simulator_reports_required_contribution_even_with_zero_capacity(client):
+    response = client.get("/api/simulator", params={
+        "price": 2_400_000, "saved": 400_000, "monthly": 0, "target_months": 6
+    })
+    assert response.status_code == 200
+    result = response.json()
+    assert result["needed"] == 2_000_000
+    assert result["required_monthly"] == 333_334
+    assert result["monthly_shortfall"] == 333_334
+    assert result["scenarios"][1]["months"] is None

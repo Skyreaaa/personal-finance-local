@@ -26,7 +26,7 @@ const gmailDiagnosticLabels: Record<string, string> = {
   missing_amount: 'Transaction amount missing or ambiguous',
   invalid_message_id: 'Invalid Gmail message identifier',
 };
-const categoryOptions = ['Food & drinks', 'Groceries', 'Transport', 'Parking', 'Subscriptions', 'Membership', 'Shopping', 'Bills', 'Utilities', 'Income', 'Transfer', 'Other'];
+const categoryOptions = ['Food & drinks', 'Groceries', 'Transport', 'Parking', 'Subscriptions', 'Membership', 'Shopping', 'Bills', 'Utilities', 'Income', 'Transfer', 'Investment', 'Other'];
 const nav: { page: Page; icon: typeof Home; short: string }[] = [
   { page: 'Dashboard', icon: Home, short: 'Home' },
   { page: 'Transactions', icon: Activity, short: 'Activity' },
@@ -132,6 +132,7 @@ export default function App() {
   const [sim, setSim] = useState<Simulation | null>(null);
   const [price, setPrice] = useState('2400000');
   const [saved, setSaved] = useState('0');
+  const [targetMonths, setTargetMonths] = useState('6');
   const [drawer, setDrawer] = useState<Drawer>('none');
   const [review, setReview] = useState<Transaction | null>(null);
   const [category, setCategory] = useState('Food & drinks');
@@ -204,10 +205,14 @@ export default function App() {
     if (page !== 'Simulator') return;
     const p = Math.max(1, Math.round(Number(price) || 1));
     const s = Math.max(0, Math.round(Number(saved) || 0));
+    const months = Math.max(1, Math.min(120, Math.round(Number(targetMonths) || 6)));
     let active = true;
-    void api.simulator(p, s).then(result => { if (active) setSim(result); }).catch(e => { if (active) setError((e as Error).message); });
+    setSim(null); // A new input must not display a previous simulation as current.
+    void api.simulator(p, s, undefined, months)
+      .then(result => { if (active) setSim(result); })
+      .catch(e => { if (active) setError((e as Error).message); });
     return () => { active = false; };
-  }, [page, price, saved, data]);
+  }, [page, price, saved, targetMonths, data]);
 
   function openIncomeForm(){
     setIncomeDate(todayLocal());
@@ -307,6 +312,11 @@ export default function App() {
     setReconcile(true);
   }
   const totals = data?.totals ?? { income: 0, expense: 0 };
+  const monthlyTotals = data?.month_to_date ?? totals;
+  const monthPeriod = data?.score_details?.period ?? todayLocal().slice(0, 7);
+  const estimatedPurchaseRemaining = Math.max(0, Math.round(Number(price) || 0) - Math.round(Number(saved) || 0));
+  const requestedHorizon = Math.max(1, Math.min(120, Math.round(Number(targetMonths) || 6)));
+  const requiredMonthly = sim?.required_monthly ?? Math.ceil(estimatedPurchaseRemaining / requestedHorizon);
   const available = data?.balance.available ?? 0;
   const reviewed = useMemo(() => tx.filter(t => t.needs_review), [tx]);
   const pendingTotal = Math.max(data?.review_count ?? 0, reviewed.length + gmailCandidates.length);
@@ -314,11 +324,14 @@ export default function App() {
     gmailCandidates.filter(c => c.kind === 'income').length;
   const spendCategories = useMemo(() => {
     const sums: Record<string, number> = {};
-    tx.filter(item => item.kind === 'expense').forEach(item => {
+    tx.filter(item => item.kind === 'expense' && item.date.startsWith(monthPeriod + '-')
+      && !['transfer', 'investment', 'investments'].includes(item.category.toLowerCase())).forEach(item => {
       sums[item.category] = (sums[item.category] ?? 0) + item.amount;
     });
     return Object.entries(sums).sort((a, b) => b[1] - a[1]);
-  }, [tx]);
+  }, [tx, monthPeriod]);
+  const reportCategories = Object.entries(report?.categories ?? {}).sort((a, b) => b[1] - a[1]);
+  const maxReportCategory = Math.max(1, ...reportCategories.map(c => c[1]));
   const maxCategory = Math.max(1, ...spendCategories.map(c => c[1]));
   const paymentMethods = useMemo(() => {
     const sums: Record<string, { amount: number; count: number }> = {};
@@ -518,7 +531,7 @@ export default function App() {
             <button className="card score-card texture-rings reveal" style={{ '--order': 2 } as CSSProperties} onClick={() => setDrawer('score')}>
               <div className="kicker">FINANCIAL WELLNESS</div>
               <div className="score-line"><strong>{data.score ?? '—'}</strong><small>/100</small></div>
-              <Pill tone="green">{data.score !== null && data.score >= 70 ? 'On track' : 'Estimate'}</Pill><p>Internal score · not credit</p>
+              <Pill tone={data.score === null || data.score < 70 ? 'peach' : 'green'}>{data.score === null ? 'Insufficient data' : data.score >= 70 ? 'On track' : 'Review cash flow'}</Pill><p>Recorded {monthPeriod} · internal estimate</p>
             </button>
             <button className="card sync-card reveal" style={{ '--order': 3 } as CSSProperties} onClick={() => setDrawer('sync')}>
               <div className="kicker">EMAIL IMPORT</div><h3>{gmailConnected ? 'Gmail import enabled' : 'Gmail not linked'}</h3>
@@ -531,9 +544,9 @@ export default function App() {
             <div className="mobile-review-pulse"><span>Review queue</span><strong>{pendingTotal} to review</strong><button className="pill pill-blue" onClick={() => changePage('Transactions')}>Review items</button></div>
           </div>
           <div className="mobile-monthly card reveal" style={{ '--order': 2 } as CSSProperties}>
-            <h2>This month</h2><div className="mobile-monthly-totals"><span>Income {currency(totals.income)}</span><span>Spent {currency(totals.expense)}</span></div>
-            <Progress value={totals.income > 0 ? totals.expense / totals.income * 100 : 0} />
-            <small>{totals.income > 0 ? Math.round(totals.expense / totals.income * 100) : 0}% of recorded income spent</small>
+            <h2>This month</h2><div className="mobile-monthly-totals"><span>Income {currency(monthlyTotals.income)}</span><span>Spent {currency(monthlyTotals.expense)}</span></div>
+            <Progress value={monthlyTotals.income > 0 ? monthlyTotals.expense / monthlyTotals.income * 100 : 0} />
+            <small>{monthlyTotals.income > 0 ? Math.round(monthlyTotals.expense / monthlyTotals.income * 100) + '%' : 'No income'} · current month to date</small>
           </div>
           <div className="overview-mid">
             <section className="card reviews-card texture-grain reveal" style={{ '--order': 4 } as CSSProperties}>
@@ -591,7 +604,7 @@ export default function App() {
             <section className="card simulator-preview texture-contour reveal" style={{ '--order': 8 } as CSSProperties}>
               <div className="card-top"><div><h2>Before you buy</h2><p>See what a purchase changes</p></div></div>
               <div className="sim-preview-body"><div className="sim-icon"><CreditCard size={27}/></div><div><strong>New headphones</strong><small>Target {currency(2_400_000)}</small></div></div>
-              <div className="divider"/><small>Estimated saving capacity</small><h2>{compact(Math.max(0, totals.income - totals.expense))}/mo</h2>
+              <div className="divider"/><small>Recorded surplus this month (not a forecast)</small><h2>{compact(Math.max(0, monthlyTotals.income - monthlyTotals.expense))}</h2>
               <button className="inline-primary" onClick={() => changePage('Simulator')}>Try simulator <ArrowRight size={14}/></button>
             </section>
             <button className="card streak-preview texture-ticks reveal" style={{ '--order': 9 } as CSSProperties} onClick={() => setDrawer('streak')}>
@@ -686,7 +699,15 @@ export default function App() {
           </div>
         </>}
         {page === 'Simulator' && <>
-          <div className="simulator-layout"><section className="card simulator-form texture-contour reveal"><div className="kicker">PLANNED PURCHASE</div><h2>Should I buy it?</h2><label>Purchase price (IDR)<input inputMode="numeric" type="number" min="1" value={price} onChange={e => setPrice(e.target.value)} /></label><label>Already saved (IDR)<input inputMode="numeric" type="number" min="0" value={saved} onChange={e => setSaved(e.target.value)} /></label><p className="muted">Based on recorded income, expenses and your goal budget.</p></section><section className="card capacity-card texture-rings reveal" style={{ '--order': 1 } as CSSProperties}><div className="kicker">ESTIMATED MONTHLY CAPACITY</div><div className="big-number">{currency(sim?.monthly_capacity ?? Math.max(0, totals.income - totals.expense))}</div><Pill tone="green">After recorded expenses</Pill><p>Incomplete bank notification coverage may affect this estimate.</p></section></div>
+          <div className="simulator-layout"><section className="card simulator-form texture-contour reveal"><div className="kicker">PLANNED PURCHASE</div><h2>Should I buy it?</h2><label>Purchase price (IDR)<input inputMode="numeric" type="number" min="1" value={price} onChange={e => setPrice(e.target.value)} /></label><label>Already saved (IDR)<input inputMode="numeric" type="number" min="0" value={saved} onChange={e => setSaved(e.target.value)} /></label><label>Target time (months)<input inputMode="numeric" type="number" min="1" max="120" value={targetMonths} onChange={e => setTargetMonths(e.target.value)} /></label><p className="muted">The target contribution is calculated even when monthly capacity is zero.</p></section><section className="card capacity-card texture-rings reveal" style={{ '--order': 1 } as CSSProperties}><div className="kicker">ESTIMATED MONTHLY CAPACITY</div><div className="big-number">{sim ? currency(sim.monthly_capacity) : 'Calculating…'}</div><Pill tone={sim?.monthly_capacity ? 'green' : 'peach'}>{sim?.monthly_capacity ? 'History-based estimate' : 'No reliable surplus'}</Pill><p>{sim?.capacity_explanation ?? 'Checking completed months and current-month cash flow…'}</p></section></div>
+          <div className="simulator-layout">
+            <section className="card capacity-card texture-contour reveal"><div className="kicker">REMAINING TO FUND</div><div className="big-number">{currency(sim?.needed ?? estimatedPurchaseRemaining)}</div><p>Price minus money already saved.</p></section>
+            <section className="card capacity-card texture-grid reveal"><div className="kicker">REQUIRED PER MONTH · {requestedHorizon} MONTHS</div><div className="big-number">{currency(requiredMonthly)}</div>
+              <p>{estimatedPurchaseRemaining === 0 ? 'Target already funded.' :
+                sim?.monthly_capacity && sim.monthly_capacity >= requiredMonthly ?
+                'The estimate meets this target, but is not a guarantee.' :
+                'At current capacity, the funding gap is ' + currency(sim?.monthly_shortfall ?? requiredMonthly) + ' per month.'}</p></section>
+          </div>
           <div className="section-head"><h2>Explore scenarios</h2><p>Illustrative projections, not guarantees</p></div><div className="scenario-grid">{sim?.scenarios.map((s: Scenario, i: number) => <div key={s.label} className={`card scenario-card texture-${i === 1 ? 'stack' : 'none'} reveal ${i === 1 ? 'selected' : ''}`} style={{ '--order': i + 2 } as CSSProperties}><div className="kicker">{s.label}</div><strong>{s.months === null ? 'Not feasible yet' : `${s.months} months`}</strong><span>{currency(s.monthly)} / month</span>{i === 1 && <Pill tone="lime">Balanced scenario</Pill>}</div>)}</div><p className="footnote">The simulator does not withdraw money, guarantee returns, or independently verify your bank balance.</p><button className="primary" onClick={() => { changePage('Goals'); setCreateGoal(true); setGoalTarget(price); }}>Turn into savings goal <ArrowRight size={17} /></button>
         </>}
         {page === 'Goals' && <>
@@ -771,7 +792,7 @@ export default function App() {
             </p>}
           </section>
           <div className="report-kpis"><button className="card reveal" onClick={() => setDrawer('cashflow')}><div className="kicker">INCOME</div><strong>{currency(totals.income)}</strong><small>{personalMode ? 'Personal records' : 'Demo records'}</small></button><button className="card reveal" style={{ '--order': 1 } as CSSProperties} onClick={() => setDrawer('cashflow')}><div className="kicker">EXPENSES</div><strong>{currency(totals.expense)}</strong><small>{personalMode ? 'Personal records' : 'Demo records'}</small></button><button className="card report-net texture-stack reveal" style={{ '--order': 2 } as CSSProperties} onClick={() => setDrawer('score')}><div className="kicker">NET CASH FLOW</div><strong>{currency(totals.income - totals.expense)}</strong><small>Not equal to bank account balance</small></button></div>
-          <div className="report-main"><section className="card texture-grid reveal" style={{ '--order': 3 } as CSSProperties}><h2>Income and expenses</h2><p>Based only on transactions stored locally</p>{report?.months.map((m, i) => <div className="report-month" key={m.month}><strong>{m.month}</strong><div className="stacked-bar"><span className="income-bar" style={{ width: `${m.income / Math.max(m.income, m.expense, 1) * 100}%` }} /><span className="expense-bar" style={{ width: `${m.expense / Math.max(m.income, m.expense, 1) * 100}%` }} /></div><small>{currency(m.income)} in · {currency(m.expense)} out</small><span className="sr-only">Month {i + 1}</span></div>)}</section><section className="card texture-grain reveal" style={{ '--order': 4 } as CSSProperties}><h2>Spending breakdown</h2><p>Categories use your stored corrections</p><div className="category-list">{spendCategories.map(([name, amount]) => <div className="category-row" key={name}><div><span>{name}</span><span>{compact(amount)}</span></div><Progress value={amount / maxCategory * 100}/></div>)}</div></section></div>
+          <div className="report-main"><section className="card texture-grid reveal" style={{ '--order': 3 } as CSSProperties}><h2>Income and expenses</h2><p>Based only on transactions stored locally</p>{report?.months.map((m, i) => <div className="report-month" key={m.month}><strong>{m.month}</strong><div className="stacked-bar"><span className="income-bar" style={{ width: `${m.income / Math.max(m.income, m.expense, 1) * 100}%` }} /><span className="expense-bar" style={{ width: `${m.expense / Math.max(m.income, m.expense, 1) * 100}%` }} /></div><small>{currency(m.income)} in · {currency(m.expense)} out</small><span className="sr-only">Month {i + 1}</span></div>)}</section><section className="card texture-grain reveal" style={{ '--order': 4 } as CSSProperties}><h2>Spending breakdown</h2><p>Categories use your stored corrections</p><div className="category-list">{reportCategories.map(([name, amount]) => <div className="category-row" key={name}><div><span>{name}</span><span>{compact(amount)}</span></div><Progress value={amount / maxReportCategory * 100}/></div>)}</div></section></div>
         </>}
       </main>}
       <nav className="bottom-nav" aria-label="Mobile navigation">{visibleMobilePages.map(p => { const item = nav.find(n => n.page === p)!; return <button key={p} className={page === p ? 'selected' : ''} onClick={() => changePage(p)} aria-current={page === p ? 'page' : undefined}>{p==='Investments' ? <TrendingUp size={24} aria-hidden="true"/> :
@@ -781,7 +802,14 @@ export default function App() {
     {drawer !== 'none' && data && <div className="backdrop" onClick={() => setDrawer('none')}><section className="detail-drawer" role="dialog" aria-modal="true" aria-label="Finance details" onClick={e => e.stopPropagation()}><button className="close-button" onClick={() => setDrawer('none')} aria-label="Close details"><X size={20}/></button><div className="kicker">PENNYGLIDE / DETAILS</div><h2>{drawer === 'balance' ? 'Available to spend' : drawer === 'reserved' ? 'Reserved savings' : drawer === 'score' ? 'Financial wellness' : drawer === 'sync' ? 'Data sources' : drawer === 'modules' ? 'Workspace modules' : drawer === 'cashflow' ? 'Income and expenses' : drawer === 'categories' ? 'Category breakdown' : 'Saving streak'}</h2>
       {drawer === 'balance' && <><div className="drawer-value">{currency(available)}</div><p>Calculated from the recorded baseline and transactions, minus virtual goal reservations. This is not a live bank balance.</p><DetailRow label={data.balance.balance_mode === 'opening' ? 'Opening balance' : 'Last recorded balance'} value={currency(data.balance.bank_balance)} /><DetailRow label="Net recorded cash flow since baseline" value={currency(data.balance.net_change)} /><DetailRow label="Estimated balance before goals" value={currency(data.balance.estimated_balance)} /><DetailRow label="Allocated" value={currency(data.balance.reserved)} /><DetailRow label="Last manually entered" value={data.balance.last_verified || 'Unverified'} /><button className="primary" onClick={() => { setDrawer('none'); openBalanceDialog(); }}>Reconcile actual balance</button></>}
       {drawer === 'reserved' && <><div className="drawer-value">{currency(data.balance.reserved)}</div><p>Virtual goals reserve money within your existing balance, without transferring it.</p>{data.goals.map(g => <DetailRow key={g.id} label={g.name} value={currency(g.allocated)}/>)}<button className="primary" onClick={() => changePage('Goals')}>View goals</button></>}
-      {drawer === 'score' && <><div className="drawer-value">{data.score ?? '—'} / 100</div><p>{data.score_disclaimer}. The first-version score uses the recorded surplus-to-income ratio. It is not financial advice or an official rating.</p><DetailRow label="Income" value={currency(totals.income)} /><DetailRow label="Expenses" value={currency(totals.expense)} /></>}
+      {drawer === 'score' && <><div className="drawer-value">{data.score ?? '—'} / 100</div>
+        <p>{data.score_disclaimer}. The first-version formula starts at 40 when eligible income is recorded and increases with the surplus-to-income ratio (capped at 100). A deficit therefore remains at 40 even when the dashboard updates.</p>
+        <DetailRow label={'Recorded income · ' + monthPeriod} value={currency(data.score_details?.income ?? monthlyTotals.income)} />
+        <DetailRow label="Eligible expenses · month to date" value={currency(data.score_details?.expense ?? monthlyTotals.expense)} />
+        <DetailRow label="Eligible net cash flow" value={currency(data.score_details?.net ?? (monthlyTotals.income - monthlyTotals.expense))} />
+        {data.score_details?.excluded_transactions ? <p>{data.score_details.excluded_transactions} explicitly categorized transfer/investment transaction(s) excluded from the wellness score. They remain in the cash ledger.</p> : null}
+        <p>{data.score_details?.reason ?? 'Only recorded transactions count; pending Gmail candidates are excluded.'}</p>
+      </>}
       {drawer === 'modules' && <div className="workspace-module-settings">
         <p>Enable only the modules you need. Preferences are saved in your local
           Pennyglide database, not just in this browser.</p>
