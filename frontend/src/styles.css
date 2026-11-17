@@ -387,3 +387,41 @@
   .income-action-strip{flex-direction:column;align-items:stretch}
   .income-action-strip .primary{width:100%}
 }
+
+/* Investments setup — inherits Pennyglide V2 surfaces and restrained spacing */
+.investment-setup{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(290px,.85fr);gap:22px;align-items:start;max-width:1230px;margin:0 auto}
+.investment-intro{grid-column:1/-1;max-width:780px;margin:1px 0 4px}
+.investment-intro h2{font-size:clamp(27px,3.2vw,42px);letter-spacing:-1.5px;line-height:1.13;margin:12px 0}
+.investment-intro p,.investment-next-step p,.investment-risk-note{color:var(--muted);font-size:13px;line-height:1.7}
+.investment-broker-panel{padding:28px 30px;display:flex;flex-direction:column;gap:16px}
+.investment-heading{display:flex;gap:16px;align-items:flex-start;justify-content:space-between}
+.investment-heading h2{margin:0 0 6px}
+.investment-heading p{margin:0}
+.investment-connection-status{border:1px solid var(--subtle);background:var(--bg);padding:7px 10px;border-radius:20px;color:var(--muted);font-size:11px;font-weight:700;white-space:nowrap}
+.investment-broker-form{display:flex;flex-direction:column;align-items:flex-start;gap:12px;margin-top:6px}
+.investment-broker-form label{font-size:12px;color:var(--muted);font-weight:700}
+.investment-broker-form select{width:100%;min-height:47px;background:var(--surface);color:var(--ink);border-radius:11px;border:1px solid var(--subtle);font-size:14px;padding:10px 13px}
+.investment-broker-form select:focus-visible,.investment-save:focus-visible{outline:2px solid var(--blue);outline-offset:3px}
+.investment-selection-detail{display:flex;flex-direction:column;gap:5px;background:var(--bg);border:1px solid var(--subtle);border-radius:12px;padding:15px 16px;width:100%;overflow-wrap:anywhere}
+.investment-selection-detail strong{font-size:15px}
+.investment-selection-detail span,.investment-selection-detail small{font-size:12px;color:var(--muted)}
+.investment-save{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:42px}
+.investment-saved{margin:0;color:var(--green);font-size:12px;font-weight:650}
+.investment-form-note{color:var(--muted);font-size:12px;line-height:1.6;margin:0}
+.investment-broker-panel>a{font-size:12px;font-weight:700;color:var(--blue);text-decoration:underline;text-underline-offset:3px}
+.investment-next-step{border:1px dashed var(--subtle);border-radius:20px;min-height:260px;padding:36px;display:flex;align-items:center}
+.investment-next-step h3{font-size:23px;letter-spacing:-.6px;margin:13px 0 8px}
+.investment-risk-note{grid-column:1/-1;margin:0;padding:0 3px}
+@media(max-width:900px){
+  .investment-setup{grid-template-columns:1fr;max-width:730px;gap:18px}
+  .investment-intro,.investment-risk-note{grid-column:1}
+  .investment-broker-panel{padding:23px 20px}
+  .investment-next-step{min-height:180px;padding:26px}
+  .bottom-nav{grid-template-columns:repeat(5,minmax(0,1fr));padding-left:6px;padding-right:6px}
+  .bottom-nav button{min-width:0;font-size:10px}
+}
+@media(max-width:390px){
+  .investment-heading{flex-direction:column}
+  .investment-save{width:100%}
+  .bottom-nav button span{font-size:9px}
+}

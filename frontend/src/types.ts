@@ -21,7 +21,20 @@ export interface Dashboard {
 export interface Scenario { label: string; monthly: number; months: number | null }
 export interface Simulation { price: number; saved: number; needed: number; monthly_capacity: number; scenarios: Scenario[]; disclaimer: string }
 export interface Report { months: { month: string; income: number; expense: number }[]; categories: Record<string, number>; totals: { income: number; expense: number } }
-export type Page = 'Dashboard' | 'Transactions' | 'Simulator' | 'Goals' | 'Reports';
+export type Page = 'Dashboard' | 'Transactions' | 'Simulator' | 'Goals' | 'Investments' | 'Reports';
+export interface InvestmentBroker {
+  code: string; name: string; legal_name: string;
+}
+export interface InvestmentBrokerCatalogue {
+  brokers: InvestmentBroker[]; default_broker_code: string; curated_as_of: string;
+  sources: string[]; disclaimer: string;
+}
+export interface InvestmentBrokerAccount {
+  broker_code:string; broker_name:string; legal_name:string;
+  selected_by_user:boolean; editable:boolean; account_type:'personal';
+  connection_status:'not_connected';has_live_broker_connection:boolean;
+}
+
 export type Drawer = 'balance' | 'reserved' | 'score' | 'sync' | 'cashflow' | 'categories' | 'streak' | 'none';
 
 export interface GmailStatus {

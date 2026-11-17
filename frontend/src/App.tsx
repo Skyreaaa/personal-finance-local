@@ -4,10 +4,10 @@ import { flushSync } from 'react-dom';
 import {
   Activity, ArrowRight, BarChart3, Check,
   ChevronRight, CircleHelp, CreditCard, Home, Menu, Moon, Plus, RefreshCw,
-  Sun, Target, X,
+  Sun, Target, TrendingUp, X,
 } from 'lucide-react';
 import { api } from './api';
-import type { Dashboard, Drawer, GmailCandidate, GmailStatus, GmailSyncSummary, Goal, Page, Report, Scenario, Simulation, Transaction } from './types';
+import type { Dashboard, Drawer, GmailCandidate, GmailStatus, GmailSyncSummary, Goal, InvestmentBrokerAccount, InvestmentBrokerCatalogue, Page, Report, Scenario, Simulation, Transaction } from './types';
 
 const currency = (n: number) => `Rp ${new Intl.NumberFormat('id-ID', { maximumFractionDigits: 0 }).format(n)}`;
 const compact = (n: number) => n >= 1_000_000 ? `Rp ${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}m` : currency(n);
@@ -31,19 +31,20 @@ const nav: { page: Page; icon: typeof Home; short: string }[] = [
   { page: 'Transactions', icon: Activity, short: 'Activity' },
   { page: 'Simulator', icon: CreditCard, short: 'Plan' },
   { page: 'Goals', icon: Target, short: 'Goals' },
+  { page: 'Investments', icon: TrendingUp, short: 'Invest' },
   { page: 'Reports', icon: BarChart3, short: 'Reports' },
 ];
 
 const asset = (name: string) => '/figma/' + name + '.svg';
 const desktopIcons: Record<Page, string> = {
   Dashboard: 'icon-home', Transactions: 'icon-activity', Simulator: 'icon-plan',
-  Goals: 'icon-goals', Reports: 'icon-reports',
+  Goals: 'icon-goals', Investments: 'icon-reports', Reports: 'icon-reports',
 };
 const mobileIcons: Record<Page, string> = {
   Dashboard: 'mobile-icon-home', Transactions: 'mobile-icon-activity',
-  Simulator: 'mobile-icon-plan', Goals: 'mobile-icon-goals', Reports: 'icon-reports',
+  Simulator: 'mobile-icon-plan', Goals: 'mobile-icon-goals', Investments: 'icon-reports', Reports: 'icon-reports',
 };
-const mobilePages: Page[] = ['Dashboard', 'Transactions', 'Goals', 'Simulator'];
+const mobilePages: Page[] = ['Dashboard', 'Transactions', 'Investments', 'Goals', 'Simulator'];
 const dateLabel = new Intl.DateTimeFormat('en-US', { month: 'short', year: 'numeric' }).format(new Date()).toUpperCase();
 const todayLocal = () => {
   const date = new Date();
@@ -113,6 +114,14 @@ export default function App() {
   const [theme, setTheme] = useState<Theme>(() => localStorage.getItem('pennyglide.theme') === 'dark' ? 'dark' : 'light');
   const transitioningTheme = useRef(false);
   const [page, setPage] = useState<Page>('Dashboard');
+  const [brokerCatalog,setBrokerCatalog] = useState<InvestmentBrokerCatalogue | null>(null);
+  const [investmentAccount,setInvestmentAccount] = useState<InvestmentBrokerAccount | null>(null);
+  const [brokerChoice,setBrokerChoice] = useState('XC');
+  const [brokerLoading,setBrokerLoading] = useState(false);
+  const [brokerSaving,setBrokerSaving] = useState(false);
+  const [brokerError,setBrokerError] = useState('');
+  const [brokerNotice,setBrokerNotice] = useState('');
+
   const [data, setData] = useState<Dashboard | null>(null);
   const [tx, setTx] = useState<Transaction[]>([]);
   const [report, setReport] = useState<Report | null>(null);
@@ -201,6 +210,32 @@ export default function App() {
     setIncomeAmount('');
     setIncomeNote('');
     setIncomeOpen(true);
+  }
+  useEffect(()=>{
+    if(page!=='Investments') return;
+    let cancelled=false;
+    setBrokerLoading(true);
+    setBrokerError('');
+    Promise.all([api.investmentBrokers(),api.investmentAccount()]).then(([catalog,account])=>{
+      if(cancelled)return;
+      setBrokerCatalog(catalog);
+      setInvestmentAccount(account);
+      setBrokerChoice(account.broker_code);
+    }).catch((e:Error)=>{if(!cancelled)setBrokerError(e.message)})
+      .finally(()=>{if(!cancelled)setBrokerLoading(false)});
+    return ()=>{cancelled=true};
+  },[page]);
+  async function saveBrokerChoice(){
+    if(brokerSaving || !investmentAccount?.editable) return;
+    setBrokerSaving(true);
+    setBrokerError('');
+    setBrokerNotice('');
+    try{
+      const account=await api.selectInvestmentBroker(brokerChoice);
+      setInvestmentAccount(account);
+      setBrokerNotice('Brokerage preference saved on this device.');
+    }catch(e){setBrokerError((e as Error).message)}
+    finally{setBrokerSaving(false)}
   }
   function changePage(next: Page) { setPage(next); setDrawer('none'); setMenuOpen(false); window.scrollTo({ top: 0, behavior: 'smooth' }); }
   async function toggleTheme() {
@@ -404,12 +439,13 @@ export default function App() {
     <aside className="sidebar">
       <div className="brand"><span className="brand-logo"><img src={asset("brand-mark")} alt="" width="42" height="42" /></span><span>pennyglide</span></div>
       <div className="side-label">YOUR WORKSPACE</div>
-      <nav aria-label="Desktop navigation">{nav.map(({ page: n }) => <button key={n} className={`side-link ${page === n ? 'active' : ''}`} onClick={() => changePage(n)}><img className="side-pictogram" src={asset(desktopIcons[n])} alt="" width="25" height="25" /><span>{n === 'Simulator' ? 'Purchase simulator' : n === 'Goals' ? 'Savings goals' : n}</span></button>)}</nav>
+      <nav aria-label="Desktop navigation">{nav.map(({ page: n }) => <button key={n} className={`side-link ${page === n ? 'active' : ''}`} onClick={() => changePage(n)}>{n==='Investments' ? <TrendingUp className="side-pictogram" size={25} aria-hidden="true"/> :
+          <img className="side-pictogram" src={asset(desktopIcons[n])} alt="" width="25" height="25" />}<span>{n === 'Simulator' ? 'Purchase simulator' : n === 'Goals' ? 'Savings goals' : n}</span></button>)}</nav>
       <div className="sidebar-footer"><div className="sidebar-rule" /><strong>LOCAL FIRST</strong><span>Data stored on your device</span><Pill tone="lime">{personalMode ? "PERSONAL MODE" : "DEMO MODE"}</Pill></div>
     </aside>
     <div className="app-main">
       <header className={'top-bar ' + (page === 'Transactions' ? 'activity-header' : '')}>
-        <div className="headlines"><div className="eyebrow-mobile">{dateLabel} · {personalMode ? "PERSONAL" : "DEMO"}</div><h1>{page === 'Dashboard' ? <><span className="desktop-only-title">Overview</span><span className="mobile-only-title">Your money.</span></> : page === 'Transactions' ? <><span className="desktop-only-title">Transactions</span><span className="mobile-only-title">Activity</span></> : page === 'Goals' ? 'Savings goals' : page === 'Simulator' ? 'Before you buy' : page}</h1><p>{page === 'Dashboard' ? 'Your money, prioritized.' : page === 'Transactions' ? (gmailConnected ? 'Review imported transactions · check every suggestion' : 'Review demo transactions · Gmail import not connected') : page === 'Simulator' ? 'A better buying decision starts with a plan.' : page === 'Goals' ? 'Make room for the things that matter.' : 'Financial clarity, without a spreadsheet.'}</p></div>
+        <div className="headlines"><div className="eyebrow-mobile">{dateLabel} · {personalMode ? "PERSONAL" : "DEMO"}</div><h1>{page === 'Dashboard' ? <><span className="desktop-only-title">Overview</span><span className="mobile-only-title">Your money.</span></> : page === 'Transactions' ? <><span className="desktop-only-title">Transactions</span><span className="mobile-only-title">Activity</span></> : page === 'Goals' ? 'Savings goals' : page === 'Simulator' ? 'Before you buy' : page}</h1><p>{page === 'Dashboard' ? 'Your money, prioritized.' : page === 'Transactions' ? (gmailConnected ? 'Review imported transactions · check every suggestion' : 'Review demo transactions · Gmail import not connected') : page === 'Investments' ? 'Your brokerage account and future holdings.' : page === 'Simulator' ? 'A better buying decision starts with a plan.' : page === 'Goals' ? 'Make room for the things that matter.' : 'Financial clarity, without a spreadsheet.'}</p></div>
         <div className="header-actions">{themeButton}<Pill tone="blue">{dateLabel} · {personalMode ? "PERSONAL" : "DEMO"}</Pill><button className="header-sync" onClick={() => setDrawer('sync')}><RefreshCw size={15} /> <span>Data status</span></button><div className="mobile-menu"><button className="icon-button" onClick={() => setMenuOpen(!menuOpen)} aria-label="More pages"><Menu size={21} /></button>{menuOpen && <div className="mobile-pop"><button onClick={() => changePage('Reports')}>Reports</button><button onClick={openBalanceDialog}>Reconcile balance</button></div>}</div></div>
       </header>
       {error && <div role="alert" className="error-banner"><strong>Action needed:</strong> {error}<button onClick={() => setError('')} aria-label="Dismiss error"><X size={18}/></button></div>}
@@ -626,12 +662,57 @@ export default function App() {
           <div className="goal-grid">{data.goals.map((g, i) => <section className={`card goal-card texture-${i % 2 === 0 ? 'contour' : 'rings'} reveal`} key={g.id} style={{ '--order': i + 1 } as CSSProperties}><div className="goal-title"><h2>{g.name}</h2><Pill tone="green">ACTIVE</Pill></div><strong>{currency(g.funded)} <span>/ {currency(g.target)}</span></strong><Progress value={g.progress}/><p>{g.progress}% funded · {currency(g.allocated)} allocated</p><button className="primary" onClick={() => { setAllocateTo(g); setAllocAmount('100000'); }}><Plus size={17}/> Allocate money</button></section>)}</div>
           <section className="card savings-streak texture-ticks reveal" style={{ '--order': 3 } as CSSProperties}><div><h2>Weekly saving streak</h2><strong>{data.streak_weeks} consecutive weeks</strong><p>Only actual recorded allocations count toward your streak. No fabricated demo history.</p></div><div className="week-boxes">{'MTWTFSS'.split('').map((d, i) => <span className={i < Math.min(data.streak_weeks, 7) ? 'filled' : ''} key={i}>{d}</span>)}</div></section>
         </>}
+        {page === 'Investments' && <section className="investment-setup">
+          <div className="investment-intro">
+            <div className="kicker">INVESTMENT ACCOUNT · SETUP</div>
+            <h2>Your brokerage, on record.</h2>
+            <p>Keep track of which Indonesian securities company holds your personal brokerage account. This is a local preference, not an account connection.</p>
+          </div>
+          <section className="card investment-broker-panel reveal texture-grain" aria-labelledby="investment-broker-heading">
+            <div className="investment-heading">
+              <div><h2 id="investment-broker-heading">Brokerage provider</h2>
+                <p>Select the securities company that holds your brokerage account.</p></div>
+              <span className="investment-connection-status">Not connected</span>
+            </div>
+            {brokerLoading && <p role="status" className="investment-form-note">Loading broker choices…</p>}
+            {brokerError && <p role="alert" className="gmail-error">{brokerError}</p>}
+            {brokerCatalog && investmentAccount && <div className="investment-broker-form">
+              <label htmlFor="investment-broker-select">Registered securities company</label>
+              <select id="investment-broker-select" value={brokerChoice} disabled={brokerSaving||!investmentAccount.editable}
+                onChange={e=>{setBrokerChoice(e.target.value);setBrokerNotice('')}}>
+                {brokerCatalog.brokers.map(b=><option key={b.code} value={b.code}>{b.name} · {b.code}</option>)}
+              </select>
+              {(() => {const choice=brokerCatalog.brokers.find(b=>b.code===brokerChoice);
+                return choice ? <div className="investment-selection-detail">
+                  <strong>{choice.legal_name}</strong>
+                  <span>BEI broker code: {choice.code}</span>
+                  <small>Account holder: personal · Connection: none</small>
+                </div> : null;})()}
+              <button className="primary investment-save" onClick={()=>void saveBrokerChoice()}
+                disabled={brokerSaving||!investmentAccount.editable||
+                  (investmentAccount.selected_by_user&&investmentAccount.broker_code===brokerChoice)}>
+                <Check size={16}/> {brokerSaving?'Saving…':investmentAccount.selected_by_user&&investmentAccount.broker_code===brokerChoice?'Saved':'Save brokerage'}
+              </button>
+              {brokerNotice && <p role="status" className="investment-saved">{brokerNotice}</p>}
+              {!investmentAccount.editable && <p className="investment-form-note">Switch to your personal workspace to save a broker. Demo data is isolated.</p>}
+            </div>}
+            <p className="investment-form-note">Catalogue: {brokerCatalog?.curated_as_of||'OJK/BEI reference'} · Not a live license verification. Check the current OJK directory before depositing funds.</p>
+            <a href="https://ojk.go.id/id/kanal/pasar-modal/data-dan-statistik/data-perusahaan-efek/default.aspx"
+              target="_blank" rel="noopener noreferrer">Check official OJK directory</a>
+          </section>
+          <section className="investment-next-step" aria-label="Investments next stage">
+            <div><div className="kicker">NEXT / PORTFOLIO LEDGER</div><h3>Holdings haven't been configured.</h3>
+              <p>Participant allocations, lots, buy/sell history and market prices will be added after the accounting model is implemented and reviewed. No portfolio values or returns are fabricated.</p></div>
+          </section>
+          <p className="investment-risk-note">Pennyglide does not connect to Ajaib or any other brokerage, execute trades, or authorize pooling other people's funds. A private allocation record does not establish legal securities ownership.</p>
+        </section>}
         {page === 'Reports' && <>
           <div className="report-kpis"><button className="card reveal" onClick={() => setDrawer('cashflow')}><div className="kicker">INCOME</div><strong>{currency(totals.income)}</strong><small>{personalMode ? 'Personal records' : 'Demo records'}</small></button><button className="card reveal" style={{ '--order': 1 } as CSSProperties} onClick={() => setDrawer('cashflow')}><div className="kicker">EXPENSES</div><strong>{currency(totals.expense)}</strong><small>{personalMode ? 'Personal records' : 'Demo records'}</small></button><button className="card report-net texture-stack reveal" style={{ '--order': 2 } as CSSProperties} onClick={() => setDrawer('score')}><div className="kicker">NET CASH FLOW</div><strong>{currency(totals.income - totals.expense)}</strong><small>Not equal to bank account balance</small></button></div>
           <div className="report-main"><section className="card texture-grid reveal" style={{ '--order': 3 } as CSSProperties}><h2>Income and expenses</h2><p>Based only on transactions stored locally</p>{report?.months.map((m, i) => <div className="report-month" key={m.month}><strong>{m.month}</strong><div className="stacked-bar"><span className="income-bar" style={{ width: `${m.income / Math.max(m.income, m.expense, 1) * 100}%` }} /><span className="expense-bar" style={{ width: `${m.expense / Math.max(m.income, m.expense, 1) * 100}%` }} /></div><small>{currency(m.income)} in · {currency(m.expense)} out</small><span className="sr-only">Month {i + 1}</span></div>)}</section><section className="card texture-grain reveal" style={{ '--order': 4 } as CSSProperties}><h2>Spending breakdown</h2><p>Categories use your stored corrections</p><div className="category-list">{spendCategories.map(([name, amount]) => <div className="category-row" key={name}><div><span>{name}</span><span>{compact(amount)}</span></div><Progress value={amount / maxCategory * 100}/></div>)}</div></section></div>
         </>}
       </main>}
-      <nav className="bottom-nav" aria-label="Mobile navigation">{mobilePages.map(p => { const item = nav.find(n => n.page === p)!; return <button key={p} className={page === p ? 'selected' : ''} onClick={() => changePage(p)} aria-current={page === p ? 'page' : undefined}><img src={asset(mobileIcons[p])} alt="" width="24" height="24" /><span>{item.short}</span></button>; })}</nav>
+      <nav className="bottom-nav" aria-label="Mobile navigation">{mobilePages.map(p => { const item = nav.find(n => n.page === p)!; return <button key={p} className={page === p ? 'selected' : ''} onClick={() => changePage(p)} aria-current={page === p ? 'page' : undefined}>{p==='Investments' ? <TrendingUp size={24} aria-hidden="true"/> :
+        <img src={asset(mobileIcons[p])} alt="" width="24" height="24" />}<span>{item.short}</span></button>; })}</nav>
     </div>
 
     {drawer !== 'none' && data && <div className="backdrop" onClick={() => setDrawer('none')}><section className="detail-drawer" role="dialog" aria-modal="true" aria-label="Finance details" onClick={e => e.stopPropagation()}><button className="close-button" onClick={() => setDrawer('none')} aria-label="Close details"><X size={20}/></button><div className="kicker">PENNYGLIDE / DETAILS</div><h2>{drawer === 'balance' ? 'Available to spend' : drawer === 'reserved' ? 'Reserved savings' : drawer === 'score' ? 'Financial wellness' : drawer === 'sync' ? 'Data sources' : drawer === 'cashflow' ? 'Income and expenses' : drawer === 'categories' ? 'Category breakdown' : 'Saving streak'}</h2>

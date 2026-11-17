@@ -1,4 +1,4 @@
-import type { Dashboard, GmailCandidate, GmailStatus, GmailSyncSummary, Goal, MoneyState, Report, Simulation, Transaction } from './types';
+import type { Dashboard, GmailCandidate, GmailStatus, GmailSyncSummary, Goal, MoneyState, Report, Simulation, Transaction, InvestmentBrokerAccount, InvestmentBrokerCatalogue } from './types';
 
 export async function request<T>(endpoint: string, init?: RequestInit): Promise<T> {
   let response: Response;
@@ -17,6 +17,12 @@ export async function request<T>(endpoint: string, init?: RequestInit): Promise<
 }
 export const api = {
   dashboard: () => request<Dashboard>('/dashboard'),
+  investmentBrokers: () => request<InvestmentBrokerCatalogue>('/investments/brokers'),
+  investmentAccount: () => request<InvestmentBrokerAccount>('/investments/account'),
+  selectInvestmentBroker: (broker_code: string) => request<InvestmentBrokerAccount>(
+    '/investments/account', {method:'POST',body:JSON.stringify({broker_code})}
+  ),
+
   gmailStatus: () => request<GmailStatus>('/gmail/status'),
   gmailConnect: () => request<{ authorization_url: string }>('/gmail/connect', { method: 'POST' }),
   gmailDisconnect: () => request<{ ok: boolean }>('/gmail/disconnect', { method: 'POST' }),

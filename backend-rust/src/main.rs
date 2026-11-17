@@ -1,6 +1,7 @@
 //! Pennyglide local-first Rust API.
 //! Runs on loopback; Gmail integration is opt-in and requires user OAuth consent.
 mod gmail;
+mod investments;
 mod mandiri;
 use axum::{
     extract::{Path, Query, State},
@@ -419,6 +420,12 @@ fn initialize(db:&Connection) -> rusqlite::Result<()> {
           goal_id INTEGER NOT NULL REFERENCES goals(id), amount INTEGER NOT NULL CHECK(amount>0), timestamp TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS balance_checks(id INTEGER PRIMARY KEY AUTOINCREMENT,
           balance INTEGER NOT NULL CHECK(balance>=0),timestamp TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS investment_accounts(
+          id INTEGER PRIMARY KEY CHECK(id=1),
+          broker_code TEXT NOT NULL,
+          account_type TEXT NOT NULL CHECK(account_type='personal'),
+          updated_at TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS gmail_seen(
           email_id TEXT PRIMARY KEY, status TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS gmail_candidates(
@@ -499,6 +506,8 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         .route("/api/dashboard",get(dashboard))
         .route("/api/transactions",get(list_transactions))
         .route("/api/transactions/income",post(manual_income))
+        .route("/api/investments/brokers",get(investments::list_brokers))
+        .route("/api/investments/account",get(investments::get_account).post(investments::save_account))
         .route("/api/transactions/{id}/category",patch(correct_category))
         .route("/api/goals",get(list_goals).post(create_goal))
         .route("/api/goals/{id}/allocate",post(allocate))
