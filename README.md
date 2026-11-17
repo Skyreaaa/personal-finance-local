@@ -7,7 +7,7 @@
 
 ## Gmail Mandiri import (opt-in, local only)
 
-Pennyglide can use Google Desktop OAuth to scan potential Mandiri notification emails and
+Pennyglide can use Google OAuth for a local Web Application client to scan potential Mandiri notification emails and
 queue structured transaction candidates. It does not link to a bank account; candidate
 emails do not affect cash flow until you confirm them.
 
@@ -54,7 +54,7 @@ cargo fmt --check
 cargo test
 ~~~
 
-NOTE: This chat did NOT run npm install, cargo build, cargo test, or the browser UI. If either build fails, share the exact terminal error. The original Python instructions below remain as a fallback path.
+Validation: this Rust OAuth callback/client-loader change passed 10 Cargo unit tests in an isolated build environment. OAuth consent with your actual Google account and visual browser interaction have not been verified. If your local build fails, share the exact terminal error. The original Python instructions below remain as a fallback path.
 
 ### Design-to-code changes
 
@@ -62,7 +62,7 @@ NOTE: This chat did NOT run npm install, cargo build, cargo test, or the browser
 - Figma-matched desktop Overview, Transactions, Purchase simulator, Savings goals and Reports; interactive cards, drawers and theme wave transition.
 - iPhone 15 Plus hierarchy: spendable balance, financial wellness and review pulse, monthly spending, savings goal, and bottom tabs.
 - SVG noise exports measured at over 1MB were omitted; a compact original card-grain export is reused for performance.
-- Gmail OAuth and actual Mandiri email sync remain unavailable; user data shown is demo-only.
+- Gmail OAuth is implemented in the Rust feature branch, but live mailbox sync still requires your own Google Web Application OAuth client and explicit Gmail consent. The original sample data remains demo-only.
 
 
 ## What works now
@@ -78,7 +78,7 @@ NOTE: This chat did NOT run npm install, cargo build, cargo test, or the browser
 
 ## NOT built or verified yet
 
-- Gmail OAuth sign-in, background three-minute polling, live notification fetching, or comprehensive Livin' by Mandiri email parsing. The UI explicitly says **Demo / Not connected**. No live bank data is accessed.
+- End-to-end sign-in with your real Google account and coverage of real Mandiri email formats are **not yet verified**. Rust has OAuth endpoints, three-minute polling, conservative candidate parsing and review; no bank account API is connected.
 - iOS-native application or App Store build. iPhone layout is a responsive web app.
 - Financial advice, accurate credit scoring, production access control, or guaranteed coverage of all banking transactions.
 
@@ -171,6 +171,6 @@ The API should remain bound to `127.0.0.1`, not `0.0.0.0`; there is **no authent
 
 To reset Python demo data: stop Python, delete `backend/data/pennyglide.sqlite3`, then restart the API. Local changes will be deleted.
 
-### Planned Gmail integration
+### Gmail integration
 
-A later iteration can use Google OAuth desktop flow with Gmail read-only scope, filter by **verified** Mandiri sender and message format, poll every ~3 minutes when the application is running, deduplicate Gmail message IDs, and mark ambiguous messages for review. Gmail API/OAuth requires internet and a Google Cloud OAuth client but **not** any Codex/OpenAI key. This is deliberately **not** enabled in this MVP. See `docs/ARCHITECTURE.md` for the rollout checklist.
+The Rust feature branch uses Google OAuth read-only access with a Web Application client and a loopback callback registered as http://127.0.0.1:9998. It filters by verified Mandiri sender, polls every ~3 minutes while running, deduplicates Gmail message IDs, and marks ambiguous messages for review. Gmail API/OAuth requires internet and a Google Cloud OAuth client but **not** any Codex/OpenAI key. The integration is opt-in; it remains disconnected until Google consent is granted and a verified sender filter is configured. See `docs/GMAIL_SETUP.md` for local setup.

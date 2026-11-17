@@ -4,7 +4,7 @@
 This feature requires your direct Google consent. It cannot silently access Gmail through
 ChatGPT, and it never asks for a Gmail password or Codex/OpenAI API key.
 
-## 1. Create a Google Cloud Desktop OAuth application
+## 1. Create a Google Cloud Web Application OAuth client for the local Rust server
 
 1. Open https://console.cloud.google.com/ and create/select a Google Cloud project.
 2. Enable Gmail API under APIs & Services / Library.
@@ -12,10 +12,20 @@ ChatGPT, and it never asks for a Gmail password or Codex/OpenAI API key.
    - Select External, Testing for a personal Gmail account.
    - Add your own Gmail address under Audience / Test users.
    - Choose the Gmail read-only scope.
-4. In Clients create OAuth client type Desktop app, NOT Web application.
-5. Download the JSON and place it locally at:
+4. In Clients, create a new OAuth client with type Web application.
+5. Under Authorized redirect URIs, add the exact URL:
+   http://127.0.0.1:9998
+   The scheme, host, port, path and trailing slash must match. Do not add a trailing slash.
+   Authorized JavaScript origins are not required for this server-side OAuth flow.
+6. Download the new Web client JSON and place it locally at:
    E:\Pennyslide\backend-rust\config\google-oauth-client.json
    Never upload or paste this JSON to GitHub or a chat.
+The JSON should contain a top-level web object. The Rust loader still accepts
+installed for compatibility; for the local server, use a Web application client
+with its redirect URI configured in Google Cloud. Restart Rust after replacing
+the JSON file. If Google still reports redirect_uri_mismatch, inspect the exact
+redirect_uri from error details and compare with the Authorized redirect URI
+for the same client ID. Google may take several minutes to propagate changes.
 
 Important: Gmail read-only is a broad sensitive/restricted scope. Although queries are
 restricted to specific bank senders, OAuth authorizes reading Gmail messages more broadly.
@@ -81,7 +91,10 @@ Disconnect Gmail removes the locally saved refresh token from Windows Credential
 Manager. It does not delete manually accepted transactions. For complete revocation,
 use https://myaccount.google.com/connections .
 
-- Gmail not linked: confirm Desktop OAuth JSON and own-account Test user.
+- Gmail not linked: confirm Web Application OAuth JSON and own-account Test user.
+- redirect_uri_mismatch: register exactly http://127.0.0.1:9998 under the Web client
+  Authorized redirect URIs (no slash). Verify the client ID matches the downloaded
+  JSON, and restart the Rust API after replacing it.
 - Sender filter missing: set real sender addresses in .env, restart Rust.
 - Token expired: reconnect, especially when OAuth is in Testing mode.
 - No candidates: review sender allowlist, skipped count, message format and plaintext.

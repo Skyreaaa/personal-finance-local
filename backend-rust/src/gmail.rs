@@ -16,7 +16,8 @@ use tokio::sync::{Mutex, Semaphore};
 use url::Url;
 
 const SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
-const REDIRECT: &str = "http://127.0.0.1:9998/api/gmail/callback";
+// Register this exact URI, without a trailing slash, in the Google Web OAuth client.
+const REDIRECT: &str = "http://127.0.0.1:9998";
 const KEYRING_SERVICE: &str = "pennyglide-local";
 const KEYRING_USER: &str = "gmail-readonly-refresh";
 const MAX_PAGES: usize = 5;
@@ -35,7 +36,12 @@ pub struct GmailService {
 #[derive(Clone, Deserialize)]
 struct InstalledClient {client_id: String, client_secret: String}
 #[derive(Deserialize)]
-struct CredentialsFile {installed: InstalledClient}
+struct CredentialsFile {
+    #[serde(default)]
+    installed: Option<InstalledClient>,
+    #[serde(default)]
+    web: Option<InstalledClient>,
+}
 #[derive(Clone)]
 struct GoogleClient {client_id: String, client_secret: String}
 struct PendingOAuth {state: String, verifier: String, created: Instant}
@@ -112,8 +118,10 @@ fn config()->Option<GoogleClient>{
     let path=env::var("PENNYGLIDE_GOOGLE_CLIENT_FILE").unwrap_or_else(|_|"config/google-oauth-client.json".into());
     let bytes=std::fs::read_to_string(path).ok()?;
     let v:CredentialsFile=serde_json::from_str(&bytes).ok()?;
-    if v.installed.client_id.trim().is_empty()||v.installed.client_secret.trim().is_empty(){return None}
-    Some(GoogleClient{client_id:v.installed.client_id,client_secret:v.installed.client_secret})
+    // Prefer the explicitly registered Web Application client when present.
+    let credentials=v.web.or(v.installed)?;
+    if credentials.client_id.trim().is_empty()||credentials.client_secret.trim().is_empty(){return None}
+    Some(GoogleClient{client_id:credentials.client_id,client_secret:credentials.client_secret})
 }
 impl GmailService {
     pub fn new()->Result<Self, Box<dyn std::error::Error>>{
@@ -180,7 +188,7 @@ pub async fn summary(state:&AppState)->Value{
 }
 pub async fn status(State(state):State<AppState>)->Json<Value>{Json(summary(&state).await)}
 pub async fn connect(State(state):State<AppState>)->ApiResult<Json<Value>>{
-    let client=state.gmail.client.as_ref().ok_or_else(||invalid("Download Google Desktop OAuth JSON to backend-rust/config/google-oauth-client.json first"))?;
+    let client=state.gmail.client.as_ref().ok_or_else(||invalid("Set up Google OAuth JSON in backend-rust/config/google-oauth-client.json first"))?;
     let verifier=random_string();
     let state_token=random_string();
     let challenge=URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -388,6 +396,19 @@ pub fn spawn_poll(state:AppState){
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn supports_web_and_desktop_client_json(){
+        let web:CredentialsFile=serde_json::from_str(r#"{"web":{"client_id":"web-client","client_secret":"test-only"}}"#).unwrap();
+        let desktop:CredentialsFile=serde_json::from_str(r#"{"installed":{"client_id":"desktop-client","client_secret":"test-only"}}"#).unwrap();
+        assert_eq!(web.web.unwrap().client_id,"web-client");
+        assert!(web.installed.is_none());
+        assert_eq!(desktop.installed.unwrap().client_id,"desktop-client");
+        assert!(desktop.web.is_none());
+    }
+    #[test]
+    fn redirect_is_exact_local_web_callback_without_trailing_slash(){
+        assert_eq!(REDIRECT,"http://127.0.0.1:9998");
+    }
     #[test]
     fn sender_allowlist_rejects_gmail_search_injection(){
         assert_eq!(validate_sender("notify@example.com"),Some("notify@example.com".into()));

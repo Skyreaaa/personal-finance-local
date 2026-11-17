@@ -416,6 +416,7 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         .route("/api/gmail/status",get(gmail::status))
         .route("/api/gmail/connect",post(gmail::connect))
         .route("/api/gmail/callback",get(gmail::callback))
+        .route("/",get(gmail::callback))
         .route("/api/gmail/disconnect",post(gmail::disconnect))
         .route("/api/gmail/sync",post(gmail::sync))
         .route("/api/gmail/candidates",get(gmail::candidates))
