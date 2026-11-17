@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import {
@@ -34,19 +34,26 @@ const dateLabel = new Intl.DateTimeFormat('en-US', { weekday: 'long', day: 'nume
 type Theme = 'light' | 'dark';
 type TransitionDocument = Document & { startViewTransition?: (callback: () => void) => { ready: Promise<void> } };
 
-function wavePolygon(p: number, fromRight: boolean): string {
-  const w = window.innerWidth;
-  const h = window.innerHeight;
+function wavePolygon(progress: number, fromRight: boolean): string {
+  const width = window.innerWidth;
+  const height = window.innerHeight;
+  const amplitude = Math.min(30, Math.max(16, width * 0.018));
+  const overscan = amplitude + 38;
+  const edge = fromRight
+    ? width + overscan - (width + overscan * 2) * progress
+    : -overscan + (width + overscan * 2) * progress;
   const points: string[] = [];
-  // The moving vertical boundary undulates while a new theme is revealed.
-  for (let i = 0; i <= 18; i++) {
-    const y = h * i / 18;
-    const base = fromRight ? w + 85 - (w + 170) * p : -85 + (w + 170) * p;
-    const x = base + Math.sin(i / 18 * Math.PI * 4 + p * Math.PI * 1.7) * 29;
-    points.push(`${x.toFixed(1)}px ${y.toFixed(1)}px`);
+  // Sample the wave along the screen so every intermediate frame has matching vertices.
+  for (let i = 0; i <= 28; i++) {
+    const vertical = i / 28;
+    const y = height * vertical;
+    const phase = progress * Math.PI * 0.75;
+    const wave = Math.sin(vertical * Math.PI * 3.5 + phase) * amplitude * 0.72
+      + Math.sin(vertical * Math.PI * 7 - phase * 0.55) * amplitude * 0.28;
+    points.push(`${(edge + wave).toFixed(1)}px ${y.toFixed(1)}px`);
   }
-  if (fromRight) return `polygon(${w}px 0px, ${w}px ${h}px, ${points.reverse().join(', ')})`;
-  return `polygon(0px 0px, ${points.join(', ')}, 0px ${h}px)`;
+  if (fromRight) return `polygon(${width}px 0px, ${width}px ${height}px, ${points.reverse().join(', ')})`;
+  return `polygon(0px 0px, ${points.join(', ')}, 0px ${height}px)`;
 }
 
 function Pill({ children, tone = 'neutral' }: { children: ReactNode; tone?: 'neutral' | 'lime' | 'peach' | 'green' | 'blue' }) {
@@ -59,6 +66,7 @@ function Empty({ title, message }: { title: string; message: string }) { return 
 
 export default function App() {
   const [theme, setTheme] = useState<Theme>(() => localStorage.getItem('pennyglide.theme') === 'dark' ? 'dark' : 'light');
+  const transitioningTheme = useRef(false);
   const [page, setPage] = useState<Page>('Dashboard');
   const [data, setData] = useState<Dashboard | null>(null);
   const [tx, setTx] = useState<Transaction[]>([]);
@@ -103,19 +111,31 @@ export default function App() {
 
   function changePage(next: Page) { setPage(next); setDrawer('none'); setMenuOpen(false); window.scrollTo({ top: 0, behavior: 'smooth' }); }
   async function toggleTheme() {
+    if (transitioningTheme.current) return;
     const next: Theme = theme === 'light' ? 'dark' : 'light';
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const doc = document as TransitionDocument;
     if (reduced || !doc.startViewTransition) { setTheme(next); return; }
+
+    transitioningTheme.current = true;
     try {
-      const vt = doc.startViewTransition(() => { flushSync(() => { setTheme(next); document.documentElement.dataset.theme = next; }); });
+      // Build the wave before capturing the new view to avoid work after the snapshot.
+      const frames = Array.from({ length: 11 }, (_, index) => {
+        const progress = index / 10;
+        return { clipPath: wavePolygon(progress, next === 'dark'), offset: progress };
+      });
+      const vt = doc.startViewTransition(() => {
+        flushSync(() => { setTheme(next); document.documentElement.dataset.theme = next; });
+      });
       await vt.ready;
-      const animation = document.documentElement.animate(
-        [{ clipPath: wavePolygon(0, next === 'dark') }, { clipPath: wavePolygon(1, next === 'dark') }],
-        { duration: 780, easing: 'cubic-bezier(.25,.75,.2,1)', pseudoElement: '::view-transition-new(root)' },
-      );
+      const animation = document.documentElement.animate(frames, {
+        duration: 860,
+        easing: 'cubic-bezier(.45,0,.2,1)',
+        pseudoElement: '::view-transition-new(root)',
+      });
       await animation.finished.catch(() => undefined);
     } catch { setTheme(next); }
+    finally { transitioningTheme.current = false; }
   }
   function openReview(item: Transaction) {
     setReview(item); setCategory(item.category === 'Uncategorized' ? (item.merchant === 'Kopi Tuku' ? 'Food & drinks' : 'Subscriptions') : item.category);
