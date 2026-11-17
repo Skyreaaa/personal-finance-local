@@ -25,6 +25,12 @@ fn html_as_text(html:&str)->String{
         if let Some(text)=node.value().as_text(){
             if node.ancestors().any(|ancestor|ancestor.value().as_element().is_some_and(
                 |el|matches!(el.name(),"style"|"script"|"noscript"|"svg"))){continue}
+            // In Mandiri templates adjacent spans can represent a label and its
+            // value without a block tag. A separator preserves field boundaries.
+            if !output.chars().last().is_none_or(char::is_whitespace)
+                && !text.chars().next().is_none_or(char::is_whitespace) {
+                output.push(' ');
+            }
             output.push_str(text);
         }
     }
@@ -62,10 +68,16 @@ fn field(lines:&[&str],names:&[&str])->Option<String>{
             if line.len()<=name.len() || !line.is_char_boundary(name.len()) {continue}
             let Some(prefix)=line.get(..name.len()) else {continue};
             if !prefix.eq_ignore_ascii_case(name){continue}
-            let rest=line[name.len()..].trim_start();
-            if let Some(value)=rest.strip_prefix(':'){
-                let value=value.trim();
-                if !value.is_empty(){return Some(value.to_owned())}
+            let trailing=&line[name.len()..];
+            // Permit HTML templates that render "Penerima TOKO" or
+            // "Nominal Transaksi Rp 3.000,00" on one line. Require a clear
+            // separator to avoid treating "Penerimaan" as "Penerima".
+            if let Some(first)=trailing.chars().next() {
+                if first==':' || first=='-' || first.is_whitespace() {
+                    let value=trailing.trim_start_matches(|c:char|
+                        c==':' || c=='-' || c.is_whitespace()).trim();
+                    if !value.is_empty(){return Some(value.to_owned())}
+                }
             }
         }
     }
@@ -80,6 +92,8 @@ fn numeric_rupiah(field_value:&str)->Option<i64>{
 pub enum ParseIssue {
     UnsupportedStatus,
     UnsupportedFormat,
+    UnsupportedPaymentFormat,
+    UnsupportedTransferFormat,
     MissingMerchant,
     InvalidMerchant,
     MissingAmount,
@@ -89,6 +103,8 @@ impl ParseIssue {
         match self {
             Self::UnsupportedStatus=>"unsupported_status",
             Self::UnsupportedFormat=>"unsupported_format",
+            Self::UnsupportedPaymentFormat=>"unsupported_payment_format",
+            Self::UnsupportedTransferFormat=>"unsupported_transfer_format",
             Self::MissingMerchant=>"missing_merchant",
             Self::InvalidMerchant=>"invalid_merchant",
             Self::MissingAmount=>"missing_amount",
@@ -97,7 +113,7 @@ impl ParseIssue {
     pub fn priority(self)->u8 {
         match self {
             Self::UnsupportedStatus=>1,
-            Self::UnsupportedFormat=>2,
+            Self::UnsupportedFormat|Self::UnsupportedPaymentFormat|Self::UnsupportedTransferFormat=>2,
             Self::MissingMerchant=>3,
             Self::InvalidMerchant=>4,
             Self::MissingAmount=>5,
@@ -116,7 +132,15 @@ pub fn parse_mandiri_diagnosed(subject:&str,text:&str)->Result<(ParsedNotificati
     let qris=(subj.contains("pembayaran") && (lower.contains("dengan qr")||lower.contains("qris")))
         ||subj.contains("qris");
     let transfer=subj.contains("transfer") && (subj.contains("berhasil")||lower.contains("berhasil"));
-    if !qris&&!transfer{return Err(ParseIssue::UnsupportedFormat)}
+    if !qris&&!transfer {
+        return Err(if subj.contains("pembayaran"){
+            ParseIssue::UnsupportedPaymentFormat
+        }else if subj.contains("transfer"){
+            ParseIssue::UnsupportedTransferFormat
+        }else{
+            ParseIssue::UnsupportedFormat
+        })
+    }
     let merchant=field(&lines,&["Nama Penerima","Penerima","Nama Merchant","Merchant","Tujuan Transfer"])
         .ok_or(ParseIssue::MissingMerchant)?;
     let merchant=merchant.trim();
@@ -163,10 +187,34 @@ mod tests{
     #[test]
     fn parser_reasons_are_fixed_and_never_include_pii(){
         assert_eq!(parse_mandiri_diagnosed("Promo","Penerima\nTOKO\nNominal\nRp 3.000,00").err().expect("synthetic sample should fail"),ParseIssue::UnsupportedStatus);
-        assert_eq!(parse_mandiri_diagnosed("Pembayaran Berhasil","Penerima\nTOKO\nNominal\nRp 3.000,00").err().expect("synthetic sample should fail"),ParseIssue::UnsupportedFormat);
+        assert_eq!(parse_mandiri_diagnosed("Pembayaran Berhasil","Penerima\nTOKO\nNominal\nRp 3.000,00").err().expect("synthetic sample should fail"),ParseIssue::UnsupportedPaymentFormat);
         assert_eq!(parse_mandiri_diagnosed("Pembayaran Berhasil","dengan QR\nNominal Transaksi\nRp 3.000,00").err().expect("synthetic sample should fail"),ParseIssue::MissingMerchant);
         assert_eq!(parse_mandiri_diagnosed("Pembayaran Berhasil","dengan QR\nPenerima\nTOKO\nNominal Transaksi\nRp 3.000,50").err().expect("synthetic sample should fail"),ParseIssue::MissingAmount);
         assert_eq!(ParseIssue::InvalidMerchant.code(),"invalid_merchant");
+    }
+    #[test]
+    fn html_adjacent_spans_and_inline_fields_are_recoverable(){
+        let html="<html><body><h2>Pembayaran Berhasil</h2>        <p>detail transaksi Anda dengan QR</p><table>        <tr><td><span>Penerima</span><strong>TOKO ANONIM PARKIR</strong></td></tr>        <tr><td><span>Nominal Transaksi</span><strong>Rp 8.000,00</strong></td></tr>        <tr><td><span>Tanggal</span><strong>12 Nov 2026</strong></td></tr>        </table></body></html>";
+        let variants=message_text_variants(&mime("text/html",html));
+        let (p,d)=parse_mandiri("Pembayaran Berhasil",&variants[0]).unwrap();
+        assert_eq!(p.merchant,"TOKO ANONIM PARKIR");
+        assert_eq!(p.amount,8000);
+        assert_eq!(d.as_deref(),Some("2026-11-12"));
+    }
+    #[test]
+    fn inline_plaintext_fields_do_not_match_unrelated_prefixes(){
+        let text="Berikut detail transaksi dengan QR\n          Penerima TOKO UJI\nNominal Transaksi Rp 12.000,00";
+        let (p,_)=parse_mandiri("Pembayaran Berhasil",text).unwrap();
+        assert_eq!(p.merchant,"TOKO UJI");
+        assert_eq!(p.amount,12000);
+        assert!(parse_mandiri_diagnosed("Pembayaran Berhasil",
+            "dengan QR\nPenerimaan manfaat\nNominal Transaksi Rp 12.000,00").is_err());
+    }
+    #[test]
+    fn unsupported_payment_format_is_reported_without_unsafe_import(){
+        assert_eq!(parse_mandiri_diagnosed("Pembayaran Berhasil",
+            "Penerima\nTOKO\nNominal\nRp 3.000,00").err(),
+            Some(ParseIssue::UnsupportedPaymentFormat));
     }
     #[test]
     fn qris_html_table_parses_nominal_date_and_parking_suggestion(){

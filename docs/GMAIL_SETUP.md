@@ -81,6 +81,11 @@ Only counts and predefined reason labels are returned; raw email content is neve
 included in diagnostics. If all messages are skipped, inspect those counts before
 adjusting parser rules. Do not guess that a skipped message is a non-transaction.
 
+The parser also recognizes HTML templates where labels and values are adjacent
+inline elements (for example Penerima TOKO and Nominal Transaksi Rp 3.000,00).
+Unrecognized payment and transfer notification formats have separate safe diagnostic
+codes, but are NOT auto-imported. The user must still confirm parsed candidates.
+
 If old bank emails show as duplicates but there are no candidates, choose
 **Reprocess last 7 days** in Data sources. This explicit action reads up to 500 matching
 emails in the last seven days again, including messages an older parser marked seen.

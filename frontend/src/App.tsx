@@ -17,6 +17,8 @@ const gmailDiagnosticLabels: Record<string, string> = {
   missing_mime_body: 'No readable email text or HTML body',
   unsupported_status: 'Success status not recognized',
   unsupported_format: 'Notification type not yet supported',
+  unsupported_payment_format: 'Payment notice without recognized QRIS details',
+  unsupported_transfer_format: 'Transfer notice format not recognized',
   missing_merchant: 'Recipient or merchant field not found',
   invalid_merchant: 'Recipient contains an unsafe identifier',
   missing_amount: 'Transaction amount missing or ambiguous',
