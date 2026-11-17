@@ -331,31 +331,52 @@ pub async fn summary(state:&AppState)->Value{
     })
 }
 pub async fn status(State(state):State<AppState>)->Json<Value>{Json(summary(&state).await)}
+fn google_authorization_url(client_id:&str,verifier:&str,state:&str)->ApiResult<Url>{
+    let challenge=URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let mut url=Url::parse("https://accounts.google.com/o/oauth2/v2/auth")
+        .map_err(|_|problem(StatusCode::INTERNAL_SERVER_ERROR,"OAuth URL unavailable"))?;
+    url.query_pairs_mut()
+        .append_pair("response_type","code").append_pair("client_id",client_id)
+        .append_pair("redirect_uri",REDIRECT).append_pair("scope",SCOPE)
+        .append_pair("access_type","offline").append_pair("prompt","consent")
+        .append_pair("code_challenge_method","S256").append_pair("code_challenge",&challenge)
+        .append_pair("state",state);
+    Ok(url)
+}
+fn granted_readonly_scope(scope:Option<&str>)->bool{
+    scope.unwrap_or_default().split_whitespace().any(|value|value==SCOPE)
+}
+fn take_pending_oauth(pending:&mut Option<PendingOAuth>,returned:&str)->ApiResult<PendingOAuth>{
+    let Some(current)=pending.as_ref() else{
+        return Err(invalid("No OAuth request is awaiting confirmation"))
+    };
+    if current.created.elapsed()>Duration::from_secs(600){
+        *pending=None;
+        return Err(problem(StatusCode::BAD_REQUEST,"OAuth state is invalid or expired"))
+    }
+    // Invalid cross-site callback cannot cancel legitimate pending consent.
+    // Only a matching state consumes the verifier, and only once.
+    if current.state!=returned{
+        return Err(problem(StatusCode::BAD_REQUEST,"OAuth state is invalid or expired"))
+    }
+    Ok(pending.take().expect("validated pending OAuth state"))
+}
 pub async fn connect(State(state):State<AppState>)->ApiResult<Json<Value>>{
     let client=state.gmail.client.as_ref().ok_or_else(||invalid("Set up Google OAuth JSON in backend-rust/config/google-oauth-client.json first"))?;
     let verifier=random_string();
     let state_token=random_string();
-    let challenge=URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    *state.gmail.oauth_pending.lock().await=Some(PendingOAuth{state:state_token.clone(),verifier,created:Instant::now()});
-    let mut url=Url::parse("https://accounts.google.com/o/oauth2/v2/auth")
-        .map_err(|_|problem(StatusCode::INTERNAL_SERVER_ERROR,"OAuth URL unavailable"))?;
-    url.query_pairs_mut()
-        .append_pair("response_type","code").append_pair("client_id",&client.client_id)
-        .append_pair("redirect_uri",REDIRECT).append_pair("scope",SCOPE)
-        .append_pair("access_type","offline").append_pair("prompt","consent")
-        .append_pair("code_challenge_method","S256").append_pair("code_challenge",&challenge)
-        .append_pair("state",&state_token);
+    let url=google_authorization_url(&client.client_id,&verifier,&state_token)?;
+    *state.gmail.oauth_pending.lock().await=Some(PendingOAuth{state:state_token,verifier,created:Instant::now()});
     Ok(Json(json!({"authorization_url":url.to_string()})))
 }
 pub async fn callback(State(state):State<AppState>,Query(q):Query<OAuthCallback>)->ApiResult<Redirect>{
     if q.error.is_some(){return Err(problem(StatusCode::BAD_REQUEST,"Google authorization was declined or cancelled"))}
     let code=q.code.ok_or_else(||invalid("OAuth response has no authorization code"))?;
     let returned=q.state.ok_or_else(||invalid("OAuth response has no state"))?;
-    let pending=state.gmail.oauth_pending.lock().await.take()
-        .ok_or_else(||invalid("No OAuth request is awaiting confirmation"))?;
-    if pending.created.elapsed()>Duration::from_secs(600)||pending.state!=returned {
-        return Err(problem(StatusCode::BAD_REQUEST,"OAuth state is invalid or expired"))
-    }
+    let pending={
+        let mut pending=state.gmail.oauth_pending.lock().await;
+        take_pending_oauth(&mut pending,&returned)?
+    };
     let client=state.gmail.client.as_ref().ok_or_else(||invalid("Google OAuth settings missing"))?;
     let result=state.gmail.http.post("https://oauth2.googleapis.com/token")
         .form(&[("client_id",client.client_id.as_str()),("client_secret",client.client_secret.as_str()),
@@ -364,7 +385,7 @@ pub async fn callback(State(state):State<AppState>,Query(q):Query<OAuthCallback>
         .send().await.map_err(|_|problem(StatusCode::BAD_GATEWAY,"Google token exchange failed"))?;
     if !result.status().is_success(){return Err(problem(StatusCode::BAD_GATEWAY,"Google rejected the OAuth code"))}
     let token:GoogleToken=result.json().await.map_err(|_|problem(StatusCode::BAD_GATEWAY,"Invalid token response"))?;
-    if !token.scope.as_deref().unwrap_or_default().split_whitespace().any(|s|s==SCOPE){
+    if !granted_readonly_scope(token.scope.as_deref()){
         return Err(problem(StatusCode::FORBIDDEN,"Read-only Gmail permission was not granted"))
     }
     let refresh=match token.refresh_token {
@@ -1143,6 +1164,57 @@ mod tests{
         assert!(finalize_backfill_if_complete(&reopened,&run,Utc::now()).unwrap());
         drop(reopened);
         std::fs::remove_dir_all(folder).unwrap();
+    }
+    #[test]
+    fn google_auth_url_uses_pkce_state_and_readonly_scope_only(){
+        let verifier=random_string();
+        let state=random_string();
+        assert_eq!(verifier.len(),43);
+        assert_eq!(state.len(),43);
+        assert_ne!(verifier,state);
+        let url=google_authorization_url("synthetic-client-id",&verifier,&state).unwrap();
+        assert_eq!(url.scheme(),"https");
+        assert_eq!(url.host_str(),Some("accounts.google.com"));
+        let params=url.query_pairs().into_owned().collect::<std::collections::BTreeMap<_,_>>();
+        assert_eq!(params.get("scope").unwrap(),SCOPE);
+        assert_eq!(params.get("redirect_uri").unwrap(),REDIRECT);
+        assert_eq!(params.get("code_challenge_method").unwrap(),"S256");
+        assert_eq!(params.get("state").unwrap(),&state);
+        assert_eq!(params.get("access_type").unwrap(),"offline");
+        let expected=URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        assert_eq!(params.get("code_challenge").unwrap(),&expected);
+        assert!(!url.as_str().contains(&verifier));
+    }
+    #[test]
+    fn invalid_oauth_state_does_not_consume_valid_pending_consent(){
+        let mut pending=Some(PendingOAuth{
+           state:"correct-state".into(),verifier:"private-verifier".into(),
+           created:Instant::now(),
+        });
+        let error=take_pending_oauth(&mut pending,"attacker-state").err().unwrap();
+        assert_eq!(error.0,StatusCode::BAD_REQUEST);
+        assert!(pending.is_some());
+        let correct=take_pending_oauth(&mut pending,"correct-state").unwrap();
+        assert_eq!(correct.verifier,"private-verifier");
+        assert!(pending.is_none());
+        assert!(take_pending_oauth(&mut pending,"correct-state").is_err());
+    }
+    #[test]
+    fn expired_oauth_state_is_rejected_and_cleared(){
+        let mut pending=Some(PendingOAuth{
+          state:"old-state".into(),verifier:"old-verifier".into(),
+          created:Instant::now()-Duration::from_secs(601),
+        });
+        assert!(take_pending_oauth(&mut pending,"old-state").is_err());
+        assert!(pending.is_none());
+    }
+    #[test]
+    fn oauth_scope_must_include_exact_gmail_readonly_permission(){
+        assert!(granted_readonly_scope(Some(SCOPE)));
+        assert!(granted_readonly_scope(Some(&format!("openid {SCOPE} email"))));
+        assert!(!granted_readonly_scope(None));
+        assert!(!granted_readonly_scope(Some("https://www.googleapis.com/auth/gmail.modify")));
+        assert!(!granted_readonly_scope(Some("https://www.googleapis.com/auth/gmail.readonly.extra")));
     }
     #[test]
     fn refresh_credentials_bind_to_the_google_client_without_exposing_secrets(){

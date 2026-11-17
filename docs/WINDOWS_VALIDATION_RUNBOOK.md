@@ -32,3 +32,22 @@ clean Windows 11 test account or VM, not real personal data.
 
 Repeat all applicable tests after creating a real signed installer;
 a successful source build is not proof of a working desktop release.
+
+
+## OAuth-specific acceptance after the 2026-11-17 patch
+
+- [ ] With **synthetic** OAuth config, verify POST /api/gmail/connect
+      creates a PKCE URL with read-only Gmail scope and unpredictable
+      state, without exposing a code verifier or client secret.
+- [ ] A wrong-state callback returns HTTP 400 without cancelling
+      the legitimate pending flow; replay or expired state is rejected.
+- [ ] With the user's explicit Google consent, verify the exact
+      allowed localhost redirect URI and Windows Credential Manager
+      persistence. Do not capture codes or tokens in logs.
+- [ ] A revoked refresh token yields reconnect-required while
+      preserving prior approved financial transactions.
+- [ ] Reconcile recognized email notifications against bank records;
+      missing email is not evidence of no bank expenditure.
+
+Actual Windows testing remains pending because the connection
+endpoint returned HTTP 429 in this session.

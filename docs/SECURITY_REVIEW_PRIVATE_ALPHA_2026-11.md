@@ -63,3 +63,18 @@ Keep GitHub private. Before release, perform RustSec scan,
 Windows ACL review, verified OAuth handling and privacy requirements,
 licensed market-data rights review, documented software licenses,
 a vulnerability disclosure procedure and a signed installer.
+
+
+## 2026-11-17 RustSec and Gmail OAuth follow-up
+
+The official RustSec cargo-audit 0.23.0 run FOUND 7 advisories:
+one in libsqlite3-sys and six in zip, plus 2 unmaintained
+warnings (chrono/fxhash). The Rust dependency status is now
+**known vulnerable** and remains a public-release blocker,
+not an unchecked status. See
+[RustSec/OAuth/Windows validation](RUSTSEC_OAUTH_WINDOWS_VALIDATION_2026-11-17.md).
+
+The OAuth unit regression suite reached 82/82 PASS after an
+invalid-state callback denial-of-login fix. Production HTTP
+OAuth and Windows testing remain pending due to sandbox/agent
+access constraints.
