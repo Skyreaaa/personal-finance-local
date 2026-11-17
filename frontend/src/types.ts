@@ -32,7 +32,8 @@ export interface InvestmentBrokerCatalogue {
 export interface InvestmentHolding {
   participant_id:number;participant:string;ticker:string;shares:number;lots:number;
   cost_basis:number;average_price:number;realized_pnl:number;quote:number|null;
-  quote_date:string|null;market_value:number|null;unrealized_pnl:number|null;
+  quote_date:string|null;quote_source:string|null;
+  market_value:number|null;unrealized_pnl:number|null;
 }
 export interface InvestmentParticipantSummary {
   id:number;name:string;cash_balance:number;remaining_cost_basis:number;
@@ -58,10 +59,26 @@ export interface InvestmentTrade {
   price:number;fee:number;note:string;allocations:InvestmentTradeAllocation[];
 }
 export interface InvestmentMarketDataStatus {
-  provider:'manual'; connection_status:'not_connected';live_quotes_enabled:false;
-  refresh_mode:'manual_input_only';disclaimer:string;
+  provider:'manual'|'api_co_id';
+  connection_status:'not_connected'|'configured';
+  licensed_vendor_entitlement_confirmed:boolean;
+  key_configured:boolean;
+  live_quotes_enabled:false;
+  refresh_mode:'manual_input_only'|'manual_on_demand'|'daily_eod_catchup';
+  max_symbols_per_refresh:number;
+  total_held_symbols:number;
+  disclaimer:string;
   symbols:{ticker:string;quote_as_of:string|null;source:string|null;
-    recorded_at:string|null;real_time:false}[];
+    data_kind:'manual'|'end_of_day'|null;stale:boolean|null;
+    last_provider_attempt:string|null;
+    last_provider_result:string|null;
+    last_provider_error_code:string|null;
+    real_time:false}[];
+}
+export interface EodRefreshResult {
+  provider:'api_co_id';data_kind:'end_of_day';
+  attempted:number;updated:number;unchanged:number;skipped:number;
+  rejected:number;failed:number;attempted_tickers:string[];message:string;
 }
 export interface InvestmentAuditEntry {
   id:number;event_type:'reverse_trade'|'reverse_cash';target_id:number;

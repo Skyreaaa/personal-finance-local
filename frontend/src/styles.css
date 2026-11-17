@@ -517,3 +517,9 @@
 .investment-market-status-symbols span{font-size:11px;color:var(--muted);border:1px solid var(--subtle);padding:6px 9px;border-radius:9px}
 @media(max-width:700px){.investment-market-status{flex-direction:column}
 .investment-market-status-symbols{max-width:none}}
+
+
+/* Optional vendor EOD refresh is explicit and never labeled live. */
+.investment-eod-refresh{display:inline-flex;align-items:center;gap:7px;margin-top:10px;
+ padding:9px 13px;border:1px solid var(--subtle);border-radius:9px;font-size:12px}
+.investment-eod-refresh:focus-visible{outline:2px solid var(--blue);outline-offset:3px}

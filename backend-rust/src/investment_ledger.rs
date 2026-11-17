@@ -95,7 +95,7 @@ pub fn initialize(db:&Connection)->rusqlite::Result<()>{
     );
     "#)
 }
-fn personal_account(db:&Connection)->ApiResult<()>{
+pub(crate) fn personal_account(db:&Connection)->ApiResult<()>{
     if setting(db,"data_mode")?.as_deref()!=Some("personal"){
         return Err(ApiError(StatusCode::CONFLICT,
             "Investment ledger is only available in personal mode.".into()))
@@ -150,7 +150,7 @@ pub struct Participant {id:i64,name:String}
 pub struct Holding {
     participant_id:i64,participant:String,ticker:String,shares:i64,lots:i64,
     cost_basis:i64,average_price:f64,realized_pnl:i64,
-    quote:Option<i64>,quote_date:Option<String>,market_value:Option<i64>,
+    quote:Option<i64>,quote_date:Option<String>,quote_source:Option<String>,market_value:Option<i64>,
     unrealized_pnl:Option<i64>,
 }
 #[derive(Serialize,Clone)]
@@ -176,7 +176,7 @@ struct Accounting {
     participants:Vec<Participant>,
     cash:BTreeMap<i64,i64>,
     holdings:BTreeMap<(i64,String),Slot>,
-    quotes:BTreeMap<String,(i64,String)>,
+    quotes:BTreeMap<String,(i64,String,String)>,
     trade_count:usize,
 }
 fn accounting(db:&Connection)->ApiResult<Accounting>{
@@ -204,12 +204,17 @@ fn accounting(db:&Connection)->ApiResult<Accounting>{
         }
     }
     let mut holdings:BTreeMap<(i64,String),Slot>=BTreeMap::new();
-    let mut quote_map:BTreeMap<String,(i64,String)>=BTreeMap::new();
+    let mut quote_map:BTreeMap<String,(i64,String,String)>=BTreeMap::new();
     {
         let mut stmt=db.prepare("SELECT ticker,price_per_share,price_as_of FROM investment_quotes")?;
         let rows=stmt.query_map([],|r|Ok(
             (r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?)))?;
-        for row in rows{let(t,p,d)=row?;quote_map.insert(t,(p,d));}
+        for row in rows{let(t,p,d)=row?;quote_map.insert(t,(p,d,"manual".into()));}
+        for quote in crate::investment_market::stored_quotes(db)?{
+            if quote_map.get(&quote.ticker).is_none_or(|(_,date,_)| date < &quote.date){
+                quote_map.insert(quote.ticker,(quote.close,quote.date,"api_co_id".into()));
+            }
+        }
     }
     let mut trade_count=0usize;
     {
@@ -251,6 +256,11 @@ fn accounting(db:&Connection)->ApiResult<Accounting>{
     Ok(Accounting{participants,cash,holdings,quotes:quote_map,trade_count})
 }
 
+pub(crate) fn held_symbols(db:&Connection)->ApiResult<Vec<String>>{
+    Ok(overview(db)?.holdings.into_iter()
+        .map(|holding|holding.ticker)
+        .collect::<BTreeSet<_>>().into_iter().collect())
+}
 fn overview(db:&Connection)->ApiResult<Overview>{
     let state=accounting(db)?;
     let mut rows=Vec::new();
@@ -273,7 +283,7 @@ fn overview(db:&Connection)->ApiResult<Overview>{
             personal_realized=personal_realized.checked_add(slot.realized).ok_or_else(||invalid("Profit overflow"))?;
             if slot.shares==0{continue}
             let quoted=state.quotes.get(ticker);
-            let market=if let Some((price,_))=quoted{
+            let market=if let Some((price,_,_))=quoted{
                 Some(mul(slot.shares,*price)?)
             }else{missing=true;any_unpriced.insert(ticker.clone());None};
             let pnl=market.map(|v|v-slot.basis);
@@ -285,8 +295,9 @@ fn overview(db:&Connection)->ApiResult<Overview>{
                 ticker:ticker.clone(),shares:slot.shares,lots:slot.shares/LOT_SIZE,
                 cost_basis:slot.basis,average_price:slot.basis as f64/slot.shares as f64,
                 realized_pnl:slot.realized,
-                quote:quoted.map(|(v,_)|*v),
-                quote_date:quoted.map(|(_,d)|d.clone()),
+                quote:quoted.map(|(v,_,_)|*v),
+                quote_date:quoted.map(|(_,d,_)|d.clone()),
+                quote_source:quoted.map(|(_,_,source)|source.clone()),
                 market_value:market,unrealized_pnl:pnl
             });
         }
@@ -720,6 +731,10 @@ fn record_quote(db:&Connection,input:&QuoteInput)->ApiResult<()>{
     if previous.as_deref().is_some_and(|value|value>date.as_str()){
         return Err(invalid("Price date cannot be older than the last saved quote date"))
     }
+    if crate::investment_market::stored_quote(db,&ticker)?
+        .is_some_and(|vendor|vendor.date>date){
+        return Err(invalid("Manual quote cannot predate the latest cached vendor EOD price"))
+    }
     let tx=db.unchecked_transaction()?;
     let at=Utc::now().to_rfc3339();
     tx.execute("INSERT INTO investment_quotes(ticker,price_per_share,price_as_of,source,recorded_at) \
@@ -734,33 +749,6 @@ fn record_quote(db:&Connection,input:&QuoteInput)->ApiResult<()>{
     Ok(())
 }
 /// Market feed capabilities are explicit to avoid misleading real-time labels.
-pub async fn market_data_status(State(s):State<AppState>)->ApiResult<Json<Value>>{
-    let db=lock(&s)?;
-    personal_account(&db)?;
-    let holding_symbols=overview(&db)?.holdings.into_iter()
-        .map(|h|h.ticker).collect::<BTreeSet<_>>();
-    let mut symbols=Vec::new();
-    for ticker in holding_symbols {
-        let quote:Option<(String,String,String)>=db.query_row(
-            "SELECT price_as_of,source,recorded_at FROM investment_quotes WHERE ticker=?1",
-            [&ticker],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-        symbols.push(json!({
-            "ticker":ticker,
-            "quote_as_of":quote.as_ref().map(|(date,_,_)|date.clone()),
-            "source":quote.as_ref().map(|(_,source,_)|source.clone()),
-            "recorded_at":quote.as_ref().map(|(_,_,recorded)|recorded.clone()),
-            "real_time":false,
-        }));
-    }
-    Ok(Json(json!({
-        "provider":"manual",
-        "connection_status":"not_connected",
-        "live_quotes_enabled":false,
-        "refresh_mode":"manual_input_only",
-        "symbols":symbols,
-        "disclaimer":"No licensed IDX data API is configured. All stock prices are manually supplied and may be stale.",
-    })))
-}
 pub async fn create_quote(State(s):State<AppState>,Json(input):Json<QuoteInput>)
     ->ApiResult<Json<Value>>{
     let db=lock(&s)?;
@@ -898,6 +886,31 @@ mod tests{
         assert!(record_trade(&mut db,&original_request).is_err());
         trade(&mut db,a,b,"buy","corrected-buy-0001",6,4,5100,10000,"2026-11-02").unwrap();
         assert_eq!(overview(&db).unwrap().cost_basis_total,5_110_000);
+    }
+    #[test]
+    fn eod_quote_overrides_older_manual_quote_but_never_overrides_newer_manual(){
+        let(mut db,a,b)=fixture();funds(&mut db,a,b);
+        trade(&mut db,a,b,"buy","eod-test-bbca01",6,4,5000,0,"2026-11-02").unwrap();
+        record_quote(&db,&QuoteInput{ticker:"BBCA".into(),price:5100,
+            as_of:"2026-11-03".into()}).unwrap();
+        let initial=overview(&db).unwrap();
+        assert_eq!(initial.market_value,Some(5_100_000));
+        assert_eq!(initial.holdings[0].quote_source.as_deref(),Some("manual"));
+        crate::investment_market::save_quote(&db,&crate::investment_market::EodQuote{
+            ticker:"BBCA".into(),close:5500,date:"2026-11-04".into()
+        }).unwrap();
+        let updated=overview(&db).unwrap();
+        assert_eq!(updated.market_value,Some(5_500_000));
+        assert_eq!(updated.unrealized_pnl,Some(500_000));
+        assert_eq!(updated.holdings[0].quote_source.as_deref(),Some("api_co_id"));
+        let export=report_bytes(&db).unwrap();
+        assert!(export.starts_with(b"PK\x03\x04"));
+        std::fs::write("/tmp/pennyglide_eod_source_report_test.xlsx",&export).unwrap();
+        record_quote(&db,&QuoteInput{ticker:"BBCA".into(),price:5600,
+            as_of:"2026-11-05".into()}).unwrap();
+        let later=overview(&db).unwrap();
+        assert_eq!(later.market_value,Some(5_600_000));
+        assert_eq!(later.holdings[0].quote_source.as_deref(),Some("manual"));
     }
     #[test]
     fn manual_quote_history_is_append_only_and_rejects_out_of_order_prices(){
@@ -1046,6 +1059,20 @@ fn report_bytes(db:&Connection)->ApiResult<Vec<u8>>{
     let trades=trade_rows(db)?;
     let cash_events=cash_rows(db)?;
     let audit=audit_rows(db)?;
+    let quote_events={
+        let mut stmt=db.prepare(
+            "SELECT ticker,price_per_share,price_as_of,'manual' as source,recorded_at
+             FROM investment_quote_history
+             UNION ALL
+             SELECT ticker,price_per_share,price_as_of,'api_co_id' as source,received_at
+             FROM investment_eod_quote_history
+             ORDER BY recorded_at DESC,price_as_of DESC")?;
+        let rows=stmt.query_map([],|r|Ok((
+            r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,
+            r.get::<_,String>(3)?,r.get::<_,String>(4)?
+        )))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
     let now=Utc::now().format("%d %b %Y · %H:%M UTC").to_string();
     let account:Option<String>=db.query_row(
         "SELECT broker_code FROM investment_accounts WHERE id=1",[],|r|r.get(0)).optional()?;
@@ -1078,7 +1105,7 @@ fn report_bytes(db:&Connection)->ApiResult<Vec<u8>>{
         let note=Format::new().set_background_color("#ECF2F7")
             .set_font_color("#34445A").set_text_wrap().set_font_size(10);
         ws.merge_range(15,0,17,8,
-            "Sumber data: pencatatan internal Pennyglide. Kuotasi pasar hanya harga MANUAL yang diinput pengguna; bukan harga real-time BEI. Nilai pasar/ekuitas ditampilkan N/A apabila ada ticker yang belum memiliki harga. Total aset gabungan bukan otomatis kekayaan pribadi pemegang rekening.",
+            "Sumber data: pencatatan internal Pennyglide. Kuotasi pasar berasal dari harga MANUAL atau EOD penyedia yang dikonfigurasi; bukan harga real-time BEI. Nilai pasar/ekuitas ditampilkan N/A apabila ada ticker yang belum memiliki harga. Total aset gabungan bukan otomatis kekayaan pribadi pemegang rekening.",
             &note)?;
         ws.merge_range(19,0,20,8,
             "LAPORAN INTERNAL — bukan laporan audit, konfirmasi resmi sekuritas, bukti kepemilikan efek pihak lain, atau pengesahan pengelolaan dana pihak ketiga.",
@@ -1111,14 +1138,14 @@ fn report_bytes(db:&Connection)->ApiResult<Vec<u8>>{
     }
     {
         let ws=wb.add_worksheet();ws.set_name("Kepemilikan")?;
-        excel_title(ws,"RINCIAN LOT DAN POSISI SAHAM",&subtitle,10)?;
-        for(col,width)in [27.,14.,12.,15.,22.,22.,21.,23.,25.,23.,21.].iter().enumerate(){
+        excel_title(ws,"RINCIAN LOT DAN POSISI SAHAM",&subtitle,11)?;
+        for(col,width)in [27.,14.,12.,15.,22.,22.,21.,23.,25.,23.,21.,21.].iter().enumerate(){
             ws.set_column_width(col as u16,*width)?;
         }
         excel_headers(ws,5,&["Peserta","Ticker","Lot","Lembar","Cost basis (IDR)",
             "Harga rata-rata (IDR/lembar)","Harga pasar manual (IDR/lembar)",
             "Nilai pasar (IDR)","P/L belum realisasi (IDR)",
-            "P/L realisasi ticker (IDR)","Tanggal harga"])?;
+            "P/L realisasi ticker (IDR)","Tanggal harga","Sumber harga"])?;
         for(i,h)in overview.holdings.iter().enumerate(){
             let row=6+i as u32;
             excel_text(ws,row,0,&h.participant)?;
@@ -1136,24 +1163,25 @@ fn report_bytes(db:&Connection)->ApiResult<Vec<u8>>{
             excel_money(ws,row,9,h.realized_pnl)?;
             if let Some(date)=&h.quote_date{excel_date(ws,row,10,date)?;}
             else{excel_text(ws,row,10,"Belum ada")?;}
+            excel_text(ws,row,11,h.quote_source.as_deref().unwrap_or("Belum ada"))?;
         }
-        if !overview.holdings.is_empty(){ws.autofilter(5,0,5+overview.holdings.len() as u32,10)?;}
+        if !overview.holdings.is_empty(){ws.autofilter(5,0,5+overview.holdings.len() as u32,11)?;}
         ws.set_freeze_panes(6,2)?;
     }
     {
         let ws=wb.add_worksheet();ws.set_name("Per Ticker")?;
-        excel_title(ws,"REKAP KEPEMILIKAN PER PERUSAHAAN",&subtitle,8)?;
-        for(col,width)in [17.,17.,19.,20.,26.,26.,26.,23.,21.].iter().enumerate(){
+        excel_title(ws,"REKAP KEPEMILIKAN PER PERUSAHAAN",&subtitle,9)?;
+        for(col,width)in [17.,17.,19.,20.,26.,26.,26.,23.,21.,20.].iter().enumerate(){
             ws.set_column_width(col as u16,*width)?;
         }
         excel_headers(ws,5,&["Ticker","Total lot","Total lembar","Jumlah investor",
             "Cost basis (IDR)","Nilai pasar (IDR)","P/L belum realisasi (IDR)",
-            "Harga per lembar (IDR)","Tanggal harga"])?;
-        let mut groups:BTreeMap<String,(i64,i64,i64,i64,Option<i64>,Option<i64>,Option<i64>,Option<String>)>
+            "Harga per lembar (IDR)","Tanggal harga","Sumber harga"])?;
+        let mut groups:BTreeMap<String,(i64,i64,i64,i64,Option<i64>,Option<i64>,Option<i64>,Option<String>,Option<String>)>
             =BTreeMap::new();
         for h in &overview.holdings{
             let entry=groups.entry(h.ticker.clone()).or_insert(
-                (0,0,0,0,Some(0),Some(0),h.quote,h.quote_date.clone()));
+                (0,0,0,0,Some(0),Some(0),h.quote,h.quote_date.clone(),h.quote_source.clone()));
             entry.0+=h.lots;
             entry.1+=h.shares;
             entry.2+=1;
@@ -1168,7 +1196,7 @@ fn report_bytes(db:&Connection)->ApiResult<Vec<u8>>{
                 _=>None,
             };
         }
-        for(i,(ticker,(lots,shares,owners,basis,market,pnl,price,price_date)))
+        for(i,(ticker,(lots,shares,owners,basis,market,pnl,price,price_date,price_source)))
             in groups.iter().enumerate(){
             let row=6+i as u32;
             excel_text(ws,row,0,ticker)?;
@@ -1181,8 +1209,9 @@ fn report_bytes(db:&Connection)->ApiResult<Vec<u8>>{
             excel_optional_money(ws,row,7,*price)?;
             if let Some(date)=price_date{excel_date(ws,row,8,date)?;}
             else{excel_text(ws,row,8,"Belum ada")?;}
+            excel_text(ws,row,9,price_source.as_deref().unwrap_or("Belum ada"))?;
         }
-        if !groups.is_empty(){ws.autofilter(5,0,5+groups.len() as u32,8)?;}
+        if !groups.is_empty(){ws.autofilter(5,0,5+groups.len() as u32,9)?;}
         ws.set_freeze_panes(6,1)?;
     }
     {
@@ -1267,6 +1296,26 @@ fn report_bytes(db:&Connection)->ApiResult<Vec<u8>>{
         ws.set_freeze_panes(6,2)?;
     }
     {
+        let ws=wb.add_worksheet();ws.set_name("Riwayat Harga")?;
+        excel_title(ws,"RIWAYAT SUMBER HARGA SAHAM",&subtitle,5)?;
+        for(col,width)in [16.,22.,27.,20.,20.,32.].iter().enumerate(){
+            ws.set_column_width(col as u16,*width)?;
+        }
+        excel_headers(ws,5,&["Ticker","Tanggal harga","Harga/lembar IDR",
+            "Sumber","Klasifikasi","Diterima (UTC)"])?;
+        for(i,(ticker,price,date,source,received))in quote_events.iter().enumerate(){
+            let row=6+i as u32;
+            excel_text(ws,row,0,ticker)?;
+            excel_date(ws,row,1,date)?;
+            excel_money(ws,row,2,*price)?;
+            excel_text(ws,row,3,source)?;
+            excel_text(ws,row,4,if source=="manual"{"Manual"}else{"End of Day"})?;
+            excel_text(ws,row,5,received)?;
+        }
+        if !quote_events.is_empty(){ws.autofilter(5,0,5+quote_events.len() as u32,5)?;}
+        ws.set_freeze_panes(6,1)?;
+    }
+    {
         let ws=wb.add_worksheet();ws.set_name("Audit Koreksi")?;
         excel_title(ws,"JEJAK AUDIT KOREKSI TRANSAKSI",&subtitle,5)?;
         for (col,width) in [12.,27.,23.,20.,58.,19.].iter().enumerate(){
@@ -1298,11 +1347,12 @@ fn report_bytes(db:&Connection)->ApiResult<Vec<u8>>{
             ("02 · Status kepemilikan","Rekening sekuritas secara legal terdaftar atas nama pemegang akun. Alokasi internal kepada peserta tidak membuktikan hak kepemilikan resmi pada KSEI atau menyatakan pengelolaan dana bersama telah memperoleh persetujuan."),
             ("03 · Pengakuan transaksi","Setoran dan penarikan merupakan pencatatan virtual berdasarkan input operator, bukan bukti transfer bank. Transaksi beli/jual adalah salinan catatan operator, bukan trade confirmation resmi."),
             ("04 · Metode cost basis","Average cost tertimbang per peserta dan ticker. Biaya pembelian dialokasikan ke cost basis, biaya penjualan mengurangi hasil penjualan; jumlah alokasi lot harus tepat sama dengan lot transaksi."),
-            ("05 · Harga pasar","Harga pasar diisi MANUAL oleh pengguna dan ditampilkan bersama tanggalnya. Jika belum ada harga suatu ticker, nilai pasar dan unrealized P/L yang bergantung padanya dinyatakan N/A; tidak digunakan angka palsu."),
+            ("05 · Harga pasar","Harga dapat berupa MANUAL atau EOD dari penyedia data opsional, semuanya disertai tanggal. Harga EOD hanya diaktifkan setelah API key serta hak penggunaan dikonfirmasi. Jika ticker belum memiliki harga, nilai pasar dan unrealized P/L adalah N/A."),
             ("06 · Rekonsiliasi","Perlu pencocokan periodik ke laporan transaksi, posisi dan kas yang diterbitkan broker. Tidak ada koneksi langsung atau rekonsiliasi otomatis dalam versi ini."),
             ("07 · Sumber dan mata uang","Mata uang IDR. 1 lot saham IDX diasumsikan setara 100 lembar; tidak mendukung corporate action dan dividen pada tahap ini."),
             ("08 · Klasifikasi laporan","Ini laporan manajemen internal, bukan laporan keuangan audited, bukan SAK umum, bukan konfirmasi kustodian, dan tidak boleh digunakan untuk menyatakan nilai investasi pihak lain secara resmi."),
             ("09 · Koreksi dan audit","Pembatalan transaksi aktif terakhir ditulis pada jurnal audit, transaksi asal tidak dihapus. Catatan audit mencakup alasan koreksi. Masukkan ulang data perbaikan sebagai transaksi baru. Audit aplikasi lokal tidak bersifat anti-tamper atau audit eksternal."),
+            ("10 · Harga EOD","EOD otomatis opsional hanya dipakai saat key vendor dan hak penggunaan data telah dikonfirmasi. Sumber dan riwayat harga ditampilkan; harga mungkin tertunda atau stale. Tidak ada jaminan feed real-time."),
         ];
         let section=Format::new().set_background_color("#E4EDF4").set_font_color("#19324D").set_bold();
         let body=Format::new().set_text_wrap().set_font_color("#3C4B5F").set_font_size(10);

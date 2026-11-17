@@ -1,4 +1,4 @@
-import type { Dashboard, GmailCandidate, GmailStatus, GmailSyncSummary, Goal, MoneyState, Report, Simulation, Transaction, InvestmentBrokerAccount, InvestmentBrokerCatalogue, InvestmentLedger, InvestmentMarketDataStatus } from './types';
+import type { Dashboard, GmailCandidate, GmailStatus, GmailSyncSummary, Goal, MoneyState, Report, Simulation, Transaction, InvestmentBrokerAccount, InvestmentBrokerCatalogue, InvestmentLedger, InvestmentMarketDataStatus, EodRefreshResult } from './types';
 
 export async function request<T>(endpoint: string, init?: RequestInit): Promise<T> {
   let response: Response;
@@ -20,6 +20,8 @@ export const api = {
   investmentLedger: () => request<InvestmentLedger>('/investments/ledger'),
   investmentMarketDataStatus: () =>
     request<InvestmentMarketDataStatus>('/investments/market-data/status'),
+  refreshInvestmentEod: () =>
+    request<EodRefreshResult>('/investments/market-data/refresh',{method:'POST'}),
   investmentParticipant: (name:string) => request<{id:number;ok:boolean}>(
     '/investments/participants',{method:'POST',body:JSON.stringify({name})}),
   investmentCash: (payload:{request_id:string;participant_id:number;direction:'contribution'|'withdrawal';amount:number;date:string;note:string}) =>

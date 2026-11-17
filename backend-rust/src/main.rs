@@ -3,6 +3,7 @@
 mod gmail;
 mod investments;
 mod investment_ledger;
+mod investment_market;
 mod finance_export;
 mod mandiri;
 use axum::{
@@ -438,6 +439,7 @@ fn initialize(db:&Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS ix_gmail_candidates_status ON gmail_candidates(status);
     "#)?;
     investment_ledger::initialize(db)?;
+    investment_market::initialize(db)?;
     let initialized:Option<String>=db.query_row("SELECT value FROM settings WHERE key='initialized'",[],|r|r.get(0)).optional()?;
     if initialized.is_some() {return Ok(())}
     // Personal databases are not seeded with fake balances, transactions, or savings goals.
@@ -500,6 +502,7 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
     initialize(&connection)?;
     let state=AppState{conn:Arc::new(Mutex::new(connection)),gmail:gmail::GmailService::new()?};
     gmail::spawn_poll(state.clone());
+    investment_market::spawn_eod_poll(state.clone());
     let cors=CorsLayer::new()
         .allow_origin(["http://127.0.0.1:9999".parse::<axum::http::HeaderValue>()?, "http://localhost:9999".parse::<axum::http::HeaderValue>()?])
         .allow_methods([Method::GET,Method::POST,Method::PATCH])
@@ -516,7 +519,8 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         .route("/api/investments/cash",post(investment_ledger::create_cash))
         .route("/api/investments/trades",post(investment_ledger::create_trade))
         .route("/api/investments/quotes",post(investment_ledger::create_quote))
-        .route("/api/investments/market-data/status",get(investment_ledger::market_data_status))
+        .route("/api/investments/market-data/status",get(investment_market::status))
+        .route("/api/investments/market-data/refresh",post(investment_market::refresh))
         .route("/api/investments/report.xlsx",get(investment_ledger::export_report))
         .route("/api/investments/trades/{id}/reverse",post(investment_ledger::reverse_trade))
         .route("/api/investments/cash/{id}/reverse",post(investment_ledger::reverse_cash))

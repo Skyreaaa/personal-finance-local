@@ -76,8 +76,11 @@ Validation: the current Rust backend and React frontend passed automated unit/bu
 - Reports, internal financial wellness estimate (not a credit score), and real streak count based on recorded goal allocations.
 - Investments: selected Indonesian brokerage (default Ajaib), participant aliases, virtual capital ledger, exact buy/sell lot allocations, per-investor weighted-average cost basis and P/L, manually dated stock quotes (not live).
 - Investments corrections: latest-active trade or cash reversal with required reason, original record preserved, virtual balances recomputed and an audit worksheet in Excel; manual quotes keep a revision history.
-- Market data status: manual only. Automatic IDX/Ajaib live, delayed or EOD quotes require a licensed provider. See [INVESTMENTS_MARKET_DATA.md](docs/INVESTMENTS_MARKET_DATA.md).
-- Formal-style **Excel XLSX downloads** from Reports: separate personal finance workbook (5 sheets) and internal pooled investment report (9 sheets, including correction audit); neither is audited nor an official statement. See [INVESTMENTS_LEDGER.md](docs/INVESTMENTS_LEDGER.md).
+- Market data status: manual by default; optional OFF-by-default EOD
+  adapter for held IDX tickers. Enabling requires an API key and independent
+  verification of provider data rights. No live prices or real provider
+  payloads have been tested. See [INVESTMENTS_MARKET_DATA.md](docs/INVESTMENTS_MARKET_DATA.md).
+- Formal-style **Excel XLSX downloads** from Reports: separate personal finance workbook (5 sheets) and internal pooled investment report (10 sheets, including quote history and correction audit); neither is audited nor an official statement. See [INVESTMENTS_LEDGER.md](docs/INVESTMENTS_LEDGER.md).
 - Conservative **local sample-notification parser** and deduplication API, for testing using fictional email strings.
 
 ## NOT built or verified yet

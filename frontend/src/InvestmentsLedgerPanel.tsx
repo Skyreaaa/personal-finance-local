@@ -16,6 +16,7 @@ type Allocation={participant_id:string;lots:string};
 export default function InvestmentsLedgerPanel(){
   const [ledger,setLedger]=useState<InvestmentLedger|null>(null);
   const [marketStatus,setMarketStatus]=useState<InvestmentMarketDataStatus|null>(null);
+  const [eodRefreshBusy,setEodRefreshBusy]=useState(false);
   const [loading,setLoading]=useState(true);
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
@@ -111,6 +112,21 @@ export default function InvestmentsLedgerPanel(){
     }catch(e){setError((e as Error).message)}
     finally{setBusy(false)}
   }
+  async function refreshEodQuotes(){
+    if(eodRefreshBusy||!marketStatus?.key_configured||
+       !marketStatus.licensed_vendor_entitlement_confirmed)return;
+    setEodRefreshBusy(true);
+    setError('');setNotice('');
+    try{
+      const result=await api.refreshInvestmentEod();
+      await load();
+      setNotice('EOD refresh: '+result.attempted+' tickers requested, '+
+        result.updated+' updated, '+result.unchanged+' unchanged, '+
+        result.skipped+' skipped, '+result.failed+' failed. '+
+        'Prices remain end-of-day, not real-time.');
+    }catch(e){setError((e as Error).message)}
+    finally{setEodRefreshBusy(false)}
+  }
   const cashValid=!!cashParticipant&&!!cashDate&&Number.isSafeInteger(Number(cashAmount))&&
     Number(cashAmount)>0&&Number(cashAmount)<=1_000_000_000_000;
   const tradeValid=participants.length>0&&!!tradeDate&&
@@ -138,13 +154,26 @@ export default function InvestmentsLedgerPanel(){
     {ledger&&<>
       <section className="investment-market-status" aria-label="Market data connection status">
         <div>
-          <strong>Market data: manual only</strong>
-          <p>Live IDX/Ajaib connection is not configured. Quotes are updated only when you save a price.</p>
+          <strong>{marketStatus?.connection_status==='configured' ?
+            'Market data: EOD provider configured' : 'Market data: manual only'}</strong>
+          <p>{marketStatus?.connection_status==='configured'?
+            'Only held IDX tickers are refreshed. Prices are daily closes, not live. Vendor rights and quote dates must remain valid.':
+            'No external data feed is active. Manual quotes remain the source of valuations until licensed API access is configured.'}</p>
+          {marketStatus?.refresh_mode==='daily_eod_catchup'&&
+            <p>Automatic EOD checking runs on weekdays while Rust is running: previous close when starting in the morning, today's close after 18:00 WIB.</p>}
+          {marketStatus?.connection_status==='configured'&&
+            <button type="button" className="secondary investment-eod-refresh"
+              disabled={busy||eodRefreshBusy||marketStatus.total_held_symbols===0}
+              onClick={()=>void refreshEodQuotes()}>
+              <RefreshCw size={15}/>{eodRefreshBusy?'Refreshing EOD…':'Refresh EOD prices'}
+            </button>}
         </div>
         <div className="investment-market-status-symbols">
           {marketStatus?.symbols.length===0?<span>No current holdings</span>:
             marketStatus?.symbols.map(item=><span key={item.ticker}>
-              {item.ticker} · {item.quote_as_of??'No quote'} · {item.source??'Unpriced'}
+              {item.ticker} · {item.quote_as_of??'No quote'} ·
+              {item.source==='api_co_id'?'Provider EOD':item.source??'Unpriced'}
+              {item.stale?' · stale':''}
             </span>)}
         </div>
       </section>
@@ -153,11 +182,15 @@ export default function InvestmentsLedgerPanel(){
           <strong>{money(ledger.overview.cash_total)}</strong></article>
         <article className="card investment-metric"><span>Remaining cost basis</span>
           <strong>{money(ledger.overview.cost_basis_total)}</strong></article>
-        <article className="card investment-metric"><span>Market value (manual)</span>
+        <article className="card investment-metric"><span>Market value (dated quotes)</span>
           <strong>{ledger.overview.market_value===null?'N/A':money(ledger.overview.market_value)}</strong></article>
         <article className="card investment-metric"><span>Realized P/L</span>
           <strong className={ledger.overview.realized_pnl>=0?'positive':'negative'}>{money(ledger.overview.realized_pnl)}</strong></article>
       </div>
+      {marketStatus?.symbols.some(symbol=>symbol.stale)&&
+        <p className="investment-price-warning">
+          At least one held ticker has a quote older than 7 days. Reported P/L uses historical dated prices, not current market values.
+        </p>}
       {ledger.overview.unpriced_tickers.length>0&&<p className="investment-price-warning">
         No manual price for {ledger.overview.unpriced_tickers.join(', ')}. Market value and unrealized P/L remain unavailable until priced.
       </p>}
@@ -194,7 +227,7 @@ export default function InvestmentsLedgerPanel(){
         <h3>Stock positions and lot ownership</h3>
         <div className="investment-table-wrap"><table className="investment-table">
           <thead><tr><th>Investor</th><th>Ticker</th><th>Lots</th><th>Shares</th>
-            <th>Avg buy*</th><th>Cost basis</th><th>Price (manual)</th><th>Unrealized P/L</th><th>Quote date</th></tr></thead>
+            <th>Avg buy*</th><th>Cost basis</th><th>Quote/share</th><th>Unrealized P/L</th><th>Quote date</th><th>Price source</th></tr></thead>
           <tbody>{ledger.overview.holdings.map(h=><tr key={String(h.participant_id)+'-'+h.ticker}>
             <td>{h.participant}</td><td><strong>{h.ticker}</strong></td>
             <td>{h.lots}</td><td>{h.shares}</td><td>{money(h.average_price)}</td>
@@ -202,6 +235,7 @@ export default function InvestmentsLedgerPanel(){
             <td>{h.quote===null?'N/A':money(h.quote)}</td>
             <td>{h.unrealized_pnl===null?'N/A':money(h.unrealized_pnl)}</td>
             <td>{h.quote_date??'Unpriced'}</td>
+            <td>{h.quote_source==='api_co_id'?'API EOD':h.quote_source??'Unpriced'}</td>
           </tr>)}</tbody>
         </table></div>
         {ledger.overview.holdings.length===0&&<p className="investment-form-note">No holdings yet. Record virtual capital and a buy trade.</p>}

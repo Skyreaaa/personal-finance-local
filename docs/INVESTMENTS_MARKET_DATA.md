@@ -1,70 +1,92 @@
-# Pennyglide Investments: IDX market data integration plan
+# Pennyglide Investments: optional IDX EOD market-data adapter
 
-Status at 2026-11-17: research and application readiness only.
-NO real-time, delayed, or EOD API feed is currently connected.
+**Status: IMPLEMENTED BUT DISABLED. No production provider key, license
+entitlement, or authenticated IDX data has been used or tested.**
 
-## Live capability
+## Implemented
 
-- Backend status endpoint GET /api/investments/market-data/status reports
-  provider=manual and live_quotes_enabled=false, plus distinct active
-  tickers and last manual quote dates.
-- All portfolio prices currently come from manual user input; every quote
-  revision is recorded in investment_quote_history.
-- An older quote as-of date cannot overwrite a newer price.
-- Pennyglide does not scrape Ajaib, store brokerage logins, or provide a
-  fabricated real-time API connection.
+- Optional backend-only HTTPS adapter for the publicly documented api.co.id
+  daily-price endpoint: GET https://use.api.co.id/idx/v2/chart/daily/{symbol}
+- Vendor documented header: x-api-co-id. Key stays only in the local Rust
+  server's process environment; never exposed in JavaScript, SQLite or Excel.
+- The feed is OFF until BOTH a private key and explicit vendor data-rights
+  acknowledgement are configured. A boolean flag is not legal proof of rights.
+- Strict EOD validation: positive whole-rupiah close, matching IDX ticker,
+  date not in the future or too old, successful provider response envelope.
+  No intraday last-price fallback or fabricated quote.
+- During the trading day, a current-day candle cannot be treated as final
+  EOD. Optional polling runs hourly between 07:00 and 22:00 WIB on weekdays
+  while the Rust backend is running. It catches up the previous completed
+  trading session when a laptop boots in the morning, and today's close
+  after 18:00 WIB. Calendar holidays are not inferred from weekdays.
+- Fetch only distinct actively held IDX tickers, maximum 10 per cycle,
+  rotate among more symbols fairly, cooldown 60 minutes, no more than
+  2 requests per ticker each day, with a global 400-request monthly ceiling.
+- Store EOD quote date, provider ID, receive timestamp and append-only
+  history in separate SQLite tables; preserve all manual prices.
+- Use newer provider EOD price for valuation only if its date is strictly
+  newer than the latest manual quote date. Old quotes cannot overwrite new.
+- UI shows source, as-of date, stale (>7 calendar days) and an optional
+  Refresh EOD prices action. EOD data is NOT real-time.
+- Investment Excel adds Riwayat Harga (10 sheets total) and price
+  provenance in the current holdings and company ticker summaries.
 
-## Official and provider evidence
+## Configuration after independently verifying vendor permission
 
-IDX / BEI provides licensed real-time, delayed, and end-of-day feeds:
+Confirm with the intended vendor that private local use may include display,
+portfolio valuation, cached/derived values, historical retention, and Excel
+export. API availability does not itself authorize IDX redistribution.
+When legally permitted, add only in the local backend environment:
+
+    PENNYGLIDE_EOD_API_CO_ID_KEY=YOUR_PRIVATE_KEY
+    PENNYGLIDE_EOD_LICENSE_CONFIRMED=true
+    PENNYGLIDE_EOD_AUTO_REFRESH=true
+
+Restart Rust. Without these, status remains manual_input_only and no
+vendor requests occur. With all three values, status is daily_eod_catchup;
+omit AUTO_REFRESH=true to use manual EOD refresh only.
+Never send the key through ChatGPT or commit it in source control.
+
+## API routes and failure behavior
+
+- GET /api/investments/market-data/status returns provider status, distinct
+  held symbols, source/as-of dates, stale markers, mode and quota limits;
+  NO secrets are included.
+- POST /api/investments/market-data/refresh attempts licensed EOD refresh;
+  without configuration, it returns HTTP 409 and makes no network requests.
+- Provider errors, outdated responses, unexpected schema, quota exhaustion,
+  HTTP errors or missing EOD close do NOT replace stored manual prices or
+  investment trades. Input validation fails closed.
+
+## Market-data sources and licensing
+
+BEI offers licensed real-time, delayed and EOD data, with distinct display
+and non-display terms (portfolio valuation included in non-display use):
 https://www.idx.id/id/produk/layanan-data-bei/
-
-IDX lists redistributors including PT RTI Infokom, PT IQ Plus Prima,
-Perum LKBN Antara, and IDX Solusi Teknologi Informasi:
-https://www.idx.id/id/produk/layanan-data-bei/
-
-BEI's 2026 catalogue describes portfolio valuation under Non-Display
-Category 2, but this classification is NOT a blanket right to display or
-redistribute prices. Confirm terms for the actual private web dashboard:
 https://www.idx.id/media/auobyarx/idx-catalogue-pricelist-updated-2026.pdf
 
-TICMIDATA documents Indonesian-market API endpoints, with daily data
-generally refreshed at end of day; access is governed by an agreement:
+api.co.id publicly documents its daily endpoint, an API key and free
+monthly request quota. Its official IDX-redistributor status and rights for
+this exact Pennyglide use have NOT been independently confirmed:
+https://api.co.id/api-saham-indonesia/
+https://docs.api.co.id/authentication/
+
+BEI publishes registered redistributors including RTI Infokom and
+IQ Plus Prima; a contractual direct or reseller alternative remains viable:
+https://www.idx.id/id/produk/layanan-data-bei/
+
+TICMIDATA documentation describes EOD-like data generally refreshed
+at market close with access under cooperation agreements:
 https://doc-api.ticmidata.co.id/
 
-ICE advertises IDX streaming and historical feeds for enterprise clients,
-but license, actual latency and affordability are not yet verified:
-https://developer.ice.com/fixed-income-data-services/catalog/indonesia-stock-exchange-idx
+## Remaining verification required
 
-## Recommended sequence
-
-1. Licensed delayed / end-of-day pilot (priority). Verify contractual rights
-   to display, calculate P/L, cache and export derived values, plus feed
-   latency and ticker coverage for BBCA, BMRI, etc.
-2. Confirm exact provider API schema, authentication, IDR price units,
-   source timezone, exchange time, corporate-action adjustment,
-   bandwidth limits and commercial pricing.
-3. Keep secrets in Windows Credential Manager or local environment
-   configuration, not frontend JavaScript, GitHub or Excel.
-4. Fetch only distinct tickers with active holdings. Deduplicate requests
-   where several investors own the same company.
-5. Persist provider ID, exchange timestamp, receive timestamp, entitlement
-   (live, delayed, EOD), and quote status with conservative stale flags.
-6. Validate quotes against trusted licensed samples before using them in
-   unrealized P/L. Failed refresh must not overwrite last-known prices.
-7. Optional real-time upgrade after entitlement, latency, cost and
-   demand justify it. Do not claim real-time from end-of-day data.
-
-## Intended adapter boundary
-
-MarketProvider: authenticated retrieval for unique active IDX tickers,
-validated symbol and currency, timeout and retry policy.
-
-QuoteCache: last quote price, as-of time, source, market state and staleness,
-with no regression from older responses.
-
-ValuationEngine: the existing exact per-investor share and cost-basis math;
-only the verified quote input changes, never the trade ledger.
-
-A data subscription does not legalize holding third-party funds in a
-personal brokerage account. Consult the broker and applicable regulation.
+1. Obtain vendor account and inspect written data-rights terms.
+2. Verify actual authenticated JSON daily candle shape and price units;
+   **only synthetic EOD payloads have been tested**. Unsupported
+   responses must leave prices unchanged, not silently guess.
+3. Compare closing prices and timestamps with authorized exchange records.
+4. Handle stock splits, trading suspensions, market holidays and special
+   sessions before relying on EOD prices for real-money performance.
+5. Validate Windows UI/mobile visual interactions after user pulls.
+6. Do not infer trading rights or legal ownership from data API access.
