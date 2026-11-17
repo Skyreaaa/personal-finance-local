@@ -293,3 +293,38 @@
  .activity-header .headlines h1{margin-top:22px}
  .activity-header .headlines p{display:block;font-size:12px;margin-top:10px}
 }
+
+
+/* V2 material visibility & hero layout correction */
+/* Badge belongs to the text column; never float over the description. */
+.hero-summary{height:100%;min-height:0;align-items:stretch}
+.hero-main{display:flex;flex-direction:column;align-items:flex-start;min-width:0;min-height:0}
+.hero-main .hero-number{margin:16px 0 7px;line-height:1.12;letter-spacing:-1.1px}
+.hero-main p{margin:0;font-size:12px;line-height:1.45;max-width:95%;min-width:0}
+.hero-status{position:static;display:inline-flex;align-items:center;flex:0 0 auto;margin-top:auto;min-width:0;max-width:100%;padding:6px 13px;line-height:1.35;white-space:normal;border-radius:999px}
+.hero-breakdown{align-self:stretch}
+/* These are locally bundled Figma SVGs with their own transparency.
+   Keep texture below content, but restore the visible layer opacity. */
+.texture-contour::before{background-size:auto 112%;background-position:right center;opacity:.73}
+.texture-rings::before{background-size:auto 100%;background-position:right center;opacity:.67}
+.texture-stack::before{background-size:auto 100%;background-position:right center;opacity:.64}
+.texture-grid::before{background-size:auto 100%;background-position:right center;opacity:.57}
+.texture-grain::before{background-size:382px 85px;background-position:center;background-repeat:repeat;opacity:.22}
+.texture-ticks::before{opacity:.5}
+:root[data-theme=dark] .texture-contour::before{opacity:.38}
+:root[data-theme=dark] .texture-rings::before{opacity:.37}
+:root[data-theme=dark] .texture-stack::before{opacity:.34}
+:root[data-theme=dark] .texture-grid::before{opacity:.31}
+:root[data-theme=dark] .texture-grain::before{opacity:.14}
+:root[data-theme=dark] .texture-ticks::before{opacity:.34}
+@media (max-width:1460px) and (min-width:621px){
+  .hero-card{min-height:194px}
+  .hero-main .hero-number{font-size:clamp(28px,2.35vw,37px)}
+}
+@media(max-width:620px){
+  .hero-main{display:flex;align-items:flex-start}
+  .hero-status{position:static;margin-top:auto;min-width:0;padding:6px 11px;font-size:10px;max-width:100%}
+  .hero-main p{font-size:11px}
+  .hero-main .hero-number{font-size:clamp(27px,8vw,33px)}
+  .texture-contour::before{background-size:auto 100%;background-position:right center}
+}
