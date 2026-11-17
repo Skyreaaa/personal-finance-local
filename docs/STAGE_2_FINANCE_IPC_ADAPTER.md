@@ -116,3 +116,18 @@ Gmail consent or an installer. All remain owner-deferred or later-gated.
 
 Manual owner test instructions, expected outcomes and evidence
 template: docs/STAGE_2_OWNER_VALIDATION_CHECKLIST.md.
+
+
+## Shared finance-core extraction status
+
+A pure crate now exists at crates/finance-core with the single
+MoneyState/Totals DTO definitions and compose_money_state /
+transaction_totals functions. The Axum dashboard and Tauri's
+synthetic finance adapter both consume this crate on the isolated
+experimental branch.
+
+The original opening/current balance SQL query still runs in
+backend-rust. It has NOT been moved to Tauri or changed. Therefore
+this is shared balance *projection*, not a complete shared SQL
+finance service. See [Shared Finance Core](STAGE_2_SHARED_FINANCE_CORE.md)
+and new owner-deferred validation steps F1–F8.

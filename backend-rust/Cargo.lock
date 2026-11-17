@@ -946,6 +946,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pennyglide-finance-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "pennyglide-local-api"
 version = "0.1.0"
 dependencies = [
@@ -954,6 +961,7 @@ dependencies = [
  "chrono",
  "dotenvy",
  "keyring",
+ "pennyglide-finance-core",
  "rand 0.8.8",
  "regex",
  "reqwest",

@@ -147,6 +147,60 @@ while the owner postpones testing.
 - [ ] E6. Validate all main UI flows, Investments opt-in and finance
       exports after the future IPC migration, before any public beta.
 
+## F. Shared finance-core extraction — all PENDING native tests
+
+Run these after the owner's Windows toolchain is ready. The static
+sandbox scripts below have been run, but Rust compilation has NOT.
+
+- [ ] F1. Verify the shared crate builds and six Rust unit tests pass:
+
+          cd crates\finance-core
+          cargo test
+
+      Expected: the shared pure balance/totals code compiles, including
+      saturation and goal reservation edge cases; no SQLite or Gmail
+      dependency is introduced into the core crate.
+- [ ] F2. Verify the main Rust backend continues using the pinned
+      lockfile with the new LOCAL path dependency:
+
+          cd backend-rust
+          cargo test --locked
+
+      Expected: every existing backend regression test passes,
+      including anchored current-balance calculations and
+      database migration. Check Cargo.lock is not unexpectedly
+      rewritten to new vulnerable third-party versions.
+- [ ] F3. Verify the Tauri experiment compiles with its own newer
+      SQLite adapter and the shared finance-core:
+
+          cd experiments\tauri-ipc-poc\src-tauri
+          cargo test
+
+      Expected: both original synthetic fixture tests and
+      synthetic finance overview/transaction tests pass.
+- [ ] F4. Using sanitized copied data in an isolated backend:
+      capture old /api/dashboard balance/totals JSON before and
+      after the shared-core change. Test opening, current
+      (anchor_date and anchor_id), older Gmail backfilled rows,
+      same-day new rows, goal reservations and negative balance.
+      Expected: JSON fields and computed rupiah values are identical.
+- [ ] F5. Verify other original workflows (transactions,
+      categorization, reports/XLSX, goals, Investments OFF/ON)
+      after activating the new backend build. Expected: no
+      unexpected differences and no data-loss regression.
+- [ ] F6. Confirm Tauri's new finance preview commands remain
+      synthetic-only, cannot accept caller-controlled SQL/DB
+      filenames, and never open an actual Pennyglide database.
+      Expected: all three Tauri commands are main-window-only,
+      failed fixture marker causes safe refusal.
+- [ ] F7. If a Cargo.lock mismatch is detected, STOP and
+      reconcile the lockfile using Cargo on the test branch.
+      Do not replace it by broadly upgrading all dependencies
+      while the seven RustSec production advisories remain open.
+- [ ] F8. Only after F1–F7 are verified and explicitly approved,
+      consider extracting SQL selection logic to finance-core.
+      Expected: anchored balances remain backward compatible.
+
 ## Recording results
 
 | ID | Status | Date | Evidence (redacted) | Notes or blocker |
@@ -156,6 +210,7 @@ while the owner postpones testing.
 | C1–C8 | PENDING | — | — | Main application on Windows |
 | D1–D8 | PENDING | — | — | User-approved Gmail consent |
 | E1–E6 | PENDING | — | — | RustSec/remediation/release |
+| F1–F8 | PENDING | — | — | Shared Rust core, Axum parity and Tauri tests |
 
 After each successful real test, replace PENDING with PASS; record a
 FAIL with a reproducible sanitized log if needed. Avoid broad PASS

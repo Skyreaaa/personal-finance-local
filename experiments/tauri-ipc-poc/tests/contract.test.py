@@ -47,15 +47,22 @@ assert "std::fs::write" not in adapter and "INSERT INTO" not in adapter
 # rather than inventing an incompatible response schema.
 real_main = (root.parent.parent / "backend-rust/src/main.rs")
 real_types = (root.parent.parent / "frontend/src/types.ts")
+shared_core = (root.parent.parent / "crates/finance-core/src/lib.rs")
 assert real_main.is_file(), "Canonical Rust source must be available during source contract audit"
 assert real_types.is_file(), "Canonical React DTO source must be available during source contract audit"
-if True:
-    canonical = real_main.read_text()
-    frontend = real_types.read_text()
-    for field in ("bank_balance", "estimated_balance", "net_change",
-                  "balance_mode", "anchor_date", "reserved", "available",
-                  "unfunded", "last_verified"):
-        assert field in canonical and field in frontend and field in adapter
+assert shared_core.is_file(), "Pure shared finance-core must exist"
+canonical = real_main.read_text()
+frontend = real_types.read_text()
+shared = shared_core.read_text()
+for field in ("bank_balance", "estimated_balance", "net_change",
+              "balance_mode", "anchor_date", "reserved", "available",
+              "unfunded", "last_verified"):
+    assert field in frontend and f"pub {field}:" in shared
+assert "pennyglide_finance_core::compose_money_state" in canonical
+assert "pennyglide_finance_core::compose_money_state" in adapter
+assert "pennyglide_finance_core::transaction_totals" in canonical
+assert "pennyglide_finance_core::transaction_totals" in adapter
+assert "pub balance: MoneyState" in adapter and "pub totals: Totals" in adapter
 
 
 sql = re.search(r'"BEGIN IMMEDIATE;(.*?)COMMIT;"', store, flags=re.S)

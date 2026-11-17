@@ -120,3 +120,18 @@ not compile or launch the native Tauri shell.
 
 See docs/STAGE_2_FINANCE_IPC_ADAPTER.md and
 docs/STAGE_2_OWNER_VALIDATION_CHECKLIST.md in the repository.
+
+
+## Finance-core shared with Axum on experimental branch
+
+The synthetic finance preview and the existing Axum dashboard now
+use the pure dependency crates/finance-core for MoneyState/Totals
+and saturating balance calculations. Each maintains its own SQLite
+adapter. No production personal DB connection or HTTP bridge was added.
+
+The backend SQL containing current-mode anchor date and ID rules
+remains unchanged. No actual Rust build was possible in this
+sandbox; validate the native shared crate and both consumers when
+the owner's Windows toolchain is available.
+
+See docs/STAGE_2_SHARED_FINANCE_CORE.md and owner validation F1–F8.

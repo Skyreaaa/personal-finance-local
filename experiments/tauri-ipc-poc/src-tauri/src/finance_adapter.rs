@@ -5,35 +5,17 @@
 //! production opening/current balance anchor semantics remain unmodified.
 //! Extract the finance engine into a shared crate before connecting real data.
 use crate::store;
+use pennyglide_finance_core::{BalanceParts, MoneyState, Totals};
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use std::{error::Error, path::Path};
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
-pub struct MoneyPreview {
-    pub bank_balance: i64,
-    pub estimated_balance: i64,
-    pub net_change: i64,
-    pub balance_mode: &'static str,
-    pub anchor_date: Option<String>,
-    pub reserved: i64,
-    pub available: i64,
-    pub unfunded: i64,
-    pub last_verified: Option<String>,
-}
-
-#[derive(Debug, Serialize, PartialEq, Eq)]
-pub struct TotalsPreview {
-    pub income: i64,
-    pub expense: i64,
-}
-
-#[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct FinanceOverviewPreview {
     pub source: &'static str,
     pub data_mode: &'static str,
-    pub balance: MoneyPreview,
-    pub totals: TotalsPreview,
+    pub balance: MoneyState,
+    pub totals: Totals,
     pub transaction_count: i64,
 }
 
@@ -51,24 +33,28 @@ pub fn overview(db_path: &Path) -> Result<FinanceOverviewPreview, Box<dyn Error>
     let net_change = data.income_idr
         .checked_sub(data.expenses_idr)
         .ok_or("Synthetic cashflow overflow")?;
+    let balance = pennyglide_finance_core::compose_money_state(BalanceParts {
+        bank_balance: data.opening_balance_idr,
+        net_change,
+        balance_mode: "opening".to_string(),
+        anchor_date: None,
+        reserved: 0,
+        last_verified: None,
+    });
+    // If this ever disagrees with the synthetic fixture snapshot, the
+    // IPC contract must fail rather than displaying contradictory money.
+    if balance.estimated_balance != data.balance_idr {
+        return Err("Synthetic balance mismatch".into());
+    }
+    let totals = pennyglide_finance_core::transaction_totals([
+        ("income", data.income_idr),
+        ("expense", data.expenses_idr),
+    ]);
     Ok(FinanceOverviewPreview {
         source: data.source,
         data_mode: "synthetic",
-        balance: MoneyPreview {
-            bank_balance: data.opening_balance_idr,
-            estimated_balance: data.balance_idr,
-            net_change,
-            balance_mode: "opening",
-            anchor_date: None,
-            reserved: 0,
-            available: data.balance_idr.max(0),
-            unfunded: 0,
-            last_verified: None,
-        },
-        totals: TotalsPreview {
-            income: data.income_idr,
-            expense: data.expenses_idr,
-        },
+        balance,
+        totals,
         transaction_count: data.transaction_count,
     })
 }

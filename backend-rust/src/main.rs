@@ -23,6 +23,7 @@ use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use pennyglide_finance_core::{BalanceParts, MoneyState, Totals};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
@@ -184,19 +185,6 @@ struct Transaction {
 struct Goal {
     id: i64, name: String, target: i64, allocated: i64, funded: i64, progress: f64,
 }
-#[derive(Serialize)]
-struct MoneyState {
-    // The entered opening/current snapshot, never a direct bank API balance.
-    bank_balance: i64,
-    estimated_balance: i64,
-    net_change: i64,
-    balance_mode: String,
-    anchor_date: Option<String>,
-    reserved: i64, available: i64, unfunded: i64, last_verified: Option<String>,
-}
-#[derive(Serialize)]
-struct Totals { income: i64, expense: i64 }
-
 fn setting(db: &Connection, key: &str) -> ApiResult<Option<String>> {
     Ok(db.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0)).optional()?)
 }
@@ -221,14 +209,15 @@ fn money_state(db: &Connection) -> ApiResult<MoneyState> {
         db.query_row("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount ELSE -amount END),0)             FROM transactions WHERE date>?1 OR (date=?1 AND id>?2)",
             params![anchor,cursor],|r|r.get(0))?
     }else{0};
-    let estimated=balance.saturating_add(net_change);
     let reserved: i64 = db.query_row("SELECT COALESCE(SUM(allocated),0) FROM goals", [], |r| r.get(0))?;
-    Ok(MoneyState {
-        bank_balance:balance,estimated_balance:estimated,net_change,balance_mode:mode,anchor_date,
-        reserved,available:estimated.saturating_sub(reserved).max(0),
-        unfunded:reserved.saturating_sub(estimated.max(0)).max(0),
-        last_verified:setting(db,"balance_check_date")?,
-    })
+    Ok(pennyglide_finance_core::compose_money_state(BalanceParts {
+        bank_balance: balance,
+        net_change,
+        balance_mode: mode,
+        anchor_date,
+        reserved,
+        last_verified: setting(db, "balance_check_date")?,
+    }))
 }
 fn transactions(db: &Connection) -> ApiResult<Vec<Transaction>> {
     let mut stmt = db.prepare("SELECT id,source_id,date,merchant,amount,kind,method,category,needs_review,description FROM transactions ORDER BY date DESC,id DESC")?;
@@ -254,10 +243,9 @@ fn goals(db: &Connection) -> ApiResult<Vec<Goal>> {
     Ok(result)
 }
 fn totals(txs: &[Transaction]) -> Totals {
-    Totals {
-        income: txs.iter().filter(|t|t.kind=="income").map(|t|t.amount).sum(),
-        expense: txs.iter().filter(|t|t.kind=="expense").map(|t|t.amount).sum(),
-    }
+    pennyglide_finance_core::transaction_totals(
+        txs.iter().map(|tx| (tx.kind.as_str(), tx.amount))
+    )
 }
 fn streak(db: &Connection) -> ApiResult<i64> {
     let mut stmt = db.prepare("SELECT timestamp FROM allocations")?;

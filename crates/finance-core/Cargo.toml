@@ -1,0 +1,9 @@
+[package]
+name = "pennyglide-finance-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Pure shared Pennyglide finance totals and balance projections"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
