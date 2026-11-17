@@ -51,3 +51,23 @@ a successful source build is not proof of a working desktop release.
 
 Actual Windows testing remains pending because the connection
 endpoint returned HTTP 429 in this session.
+
+## Owner decision — deferred personal-device validation (2026-11-17)
+
+The project owner has explicitly deferred hands-on Windows validation and
+real Gmail OAuth/Google consent tests until they can run them personally.
+This is a scheduling decision, NOT a passing test result.
+
+- [ ] Owner: run the clean Windows install/build, backup/restore, database
+      migration, protected local API and Investments OFF/ON checks.
+- [ ] Owner: authorize/test Google Gmail OAuth consent, reconnect and
+      the read-only import on their own account when ready.
+- [ ] Record observed results as PASS/FAIL with secrets and real financial
+      records redacted. Do not request credentials in chat.
+- [ ] GitHub Windows Actions workflow is still not registered/dispatched.
+      Do not move CI to main merely to bypass this decision.
+- [ ] Do not publish, deploy, or claim Windows/Gmail live acceptance while
+      these tasks are pending.
+
+Development may proceed on an isolated Tauri IPC experiment, with
+synthetic data and without altering the active Pennyglide application.
