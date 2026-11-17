@@ -266,6 +266,29 @@ pub async fn summary(state:&AppState)->Value{
              plan.map(|plan|plan.days))
         }else{(None,false,None,false,None,None)}
     };
+    let backfill_progress={
+        let db=lock(state);
+        db.ok().and_then(|db|{
+            let run=db.query_row(
+                "SELECT id,start_epoch,end_epoch FROM gmail_backfill_runs
+                 WHERE status='running' ORDER BY id DESC LIMIT 1",
+                [],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))
+            ).optional().ok().flatten()?;
+            let pending=backfill_counts(&db,run.0).ok()?;
+            let split:i64=db.query_row(
+                "SELECT count(*) FROM gmail_backfill_windows
+                 WHERE run_id=?1 AND status='split'",[run.0],|r|r.get(0)).ok()?;
+            Some(json!({
+                "state":if pending.1>0{"needs_attention"}else{"in_progress"},
+                "pending_windows":pending.0,
+                "blocked_windows":pending.1,
+                "completed_windows":pending.2,
+                "split_windows":split,
+                "range_start":Utc.timestamp_opt(run.1,0).single().map(|v|v.to_rfc3339()),
+                "range_end":Utc.timestamp_opt(run.2,0).single().map(|v|v.to_rfc3339())
+            }))
+        })
+    };
     let pending={
         let db=lock(state);
         db.ok().and_then(|db|db.query_row("SELECT COUNT(*) FROM gmail_candidates WHERE status='pending'",[],|r|r.get::<_,i64>(0)).ok()).unwrap_or(0)
@@ -289,6 +312,7 @@ pub async fn summary(state:&AppState)->Value{
         "senders_configured":has_senders,
         "interval_minutes":3,
         "last_sync":last_sync,
+        "backfill_progress":backfill_progress,
         "last_attempt":last_attempt,
         "last_scan_truncated":last_scan_truncated,
         "last_scan_window_days":last_window_days,
@@ -437,6 +461,9 @@ fn supported_sync_window(days:u16,reprocess:bool)->bool {
 const AUTO_MAX_LOOKBACK_DAYS:u16=365;
 const AUTO_INITIAL_LOOKBACK_DAYS:u16=90;
 const AUTO_OVERLAP_DAYS:i64=2;
+const BACKFILL_SPAN_SECONDS:i64=7*86400;
+const BACKFILL_WINDOWS_PER_TICK:usize=3;
+const MIN_SPLIT_SECONDS:i64=2;
 #[derive(Clone,Debug)]
 struct CatchupPlan {
     days:u16,
@@ -467,7 +494,7 @@ fn read_catchup_plan(db:&rusqlite::Connection,now:chrono::DateTime<Utc>)
     let version:Option<String>=db.query_row(
         "SELECT value FROM settings WHERE key='gmail_catchup_checkpoint_version'",[],
         |r|r.get(0)).optional()?;
-    if version.as_deref()!=Some("2"){
+    if !matches!(version.as_deref(),Some("2")|Some("3")){
         // Older app versions advanced gmail_last_sync even after truncated
         // listings. Re-scan at least 90 days on first upgraded startup,
         // regardless of a recent, potentially unreliable old checkpoint.
@@ -507,25 +534,232 @@ fn mark_scan_outcome(db:&rusqlite::Connection,now:chrono::DateTime<Utc>,
     }
     tx.commit()
 }
+
+#[derive(Debug,Clone)]
+struct BackfillWindow{
+    id:i64,
+    from:i64,
+    until:i64,
+    depth:i64
+}
+#[derive(Debug)]
+struct BackfillRun{
+    id:i64,
+    from:i64,
+    until:i64,
+    days:u16,
+    sender_fingerprint:String
+}
+fn allowed_senders_fingerprint(state:&AppState)->String{
+    let mut senders=state.gmail.senders.iter().cloned().collect::<Vec<_>>();
+    senders.sort();
+    let bytes=Sha256::digest(senders.join("\n").as_bytes());
+    format!("{bytes:x}")
+}
+/// Avoid Gmail pagination tokens in SQLite: they can expire between restarts.
+/// An absolute-time window is fully processed (all <=500 IDs) or divided.
+fn window_query(state:&AppState,window:&BackfillWindow)->String{
+    let senders=state.gmail.senders.iter().map(|s|format!("from:{s}"))
+        .collect::<Vec<_>>().join(" ");
+    // Gmail after: is strict; subtract a second. The before: limit is
+    // exclusive, and an overlap is safe because gmail_seen is idempotent.
+    format!("{{{senders}}} after:{} before:{}",window.from.saturating_sub(1),window.until)
+}
+fn create_windows(db:&rusqlite::Connection,run_id:i64,from:i64,until:i64)->rusqlite::Result<()>{
+    let mut start=from;
+    while start<until{
+        let end=start.saturating_add(BACKFILL_SPAN_SECONDS).min(until);
+        db.execute("INSERT INTO gmail_backfill_windows
+          (run_id,start_epoch,end_epoch,depth,status)
+          VALUES(?1,?2,?3,0,'pending')",params![run_id,start,end])?;
+        start=end;
+    }
+    Ok(())
+}
+fn start_or_resume_backfill(
+    db:&rusqlite::Connection,state:&AppState,now:chrono::DateTime<Utc>
+)->ApiResult<BackfillRun>{
+    let plan=read_catchup_plan(db,now)?;
+    let fingerprint=allowed_senders_fingerprint(state);
+    let existing=db.query_row(
+      "SELECT id,start_epoch,end_epoch,lookback_days,sender_fingerprint
+       FROM gmail_backfill_runs WHERE status='running' ORDER BY id DESC LIMIT 1",
+      [],|r|Ok(BackfillRun{id:r.get(0)?,from:r.get(1)?,until:r.get(2)?,
+        days:r.get::<_,i64>(3)? as u16,sender_fingerprint:r.get(4)?})
+    ).optional()?;
+    if let Some(existing)=existing.as_ref(){
+        if existing.sender_fingerprint==fingerprint{return Ok(BackfillRun{
+            id:existing.id,from:existing.from,until:existing.until,
+            days:existing.days,sender_fingerprint:fingerprint
+        })}
+    }
+    let min_time=now.timestamp()-(AUTO_MAX_LOOKBACK_DAYS as i64)*86400;
+    let from=(now.timestamp()-(plan.days as i64)*86400)
+        .min(existing.as_ref().map(|r|r.from).unwrap_or(i64::MAX))
+        .max(min_time);
+    let until=now.timestamp();
+    if until<=from{
+        return Err(problem(StatusCode::INTERNAL_SERVER_ERROR,"Invalid Gmail backfill time interval"))
+    }
+    let tx=db.unchecked_transaction()?;
+    if let Some(existing)=existing{
+        // Altered sender allowlist cannot inherit a prior run's completed
+        // windows. Re-scan the whole bounded span with new sender set.
+        tx.execute("UPDATE gmail_backfill_runs SET status='superseded',
+                    finished_at=?2 WHERE id=?1",
+          params![existing.id,now.to_rfc3339()])?;
+    }
+    tx.execute("INSERT INTO gmail_backfill_runs
+       (start_epoch,end_epoch,lookback_days,sender_fingerprint,status,created_at)
+       VALUES(?1,?2,?3,?4,'running',?5)",
+       params![from,until,plan.days as i64,fingerprint,now.to_rfc3339()])?;
+    let id=tx.last_insert_rowid();
+    create_windows(&tx,id,from,until)?;
+    if plan.gap_too_old {
+        tx.execute("INSERT INTO settings(key,value)
+              VALUES('gmail_uncovered_history_gap','true')
+              ON CONFLICT(key) DO UPDATE SET value=excluded.value",[])?;
+    }
+    if plan.first_sync{
+        tx.execute("INSERT INTO settings(key,value)
+           VALUES('gmail_initial_coverage_notice',
+           'Initial scan checks 90 days; older emails are not automatically included')
+           ON CONFLICT(key) DO NOTHING",[])?;
+    }
+    tx.commit()?;
+    Ok(BackfillRun{id,from,until,days:plan.days,sender_fingerprint:fingerprint})
+}
+fn next_backfill_window(db:&rusqlite::Connection,run:i64)
+    ->rusqlite::Result<Option<BackfillWindow>>{
+    db.query_row("SELECT id,start_epoch,end_epoch,depth
+       FROM gmail_backfill_windows
+       WHERE run_id=?1 AND status='pending'
+       ORDER BY start_epoch DESC, id DESC LIMIT 1",
+       [run],|r|Ok(BackfillWindow{
+           id:r.get(0)?,from:r.get(1)?,until:r.get(2)?,depth:r.get(3)?,
+       })).optional()
+}
+fn complete_or_split_window(
+    db:&rusqlite::Connection,window:&BackfillWindow,truncated:bool
+)->rusqlite::Result<bool>{
+    let tx=db.unchecked_transaction()?;
+    if !truncated {
+        tx.execute("UPDATE gmail_backfill_windows
+             SET status='completed' WHERE id=?1 AND status='pending'",[window.id])?;
+        tx.commit()?;
+        return Ok(false)
+    }
+    if window.until-window.from <=MIN_SPLIT_SECONDS {
+        tx.execute("UPDATE gmail_backfill_windows
+             SET status='blocked' WHERE id=?1 AND status='pending'",[window.id])?;
+        tx.commit()?;
+        return Ok(true)
+    }
+    let midpoint=window.from+(window.until-window.from)/2;
+    tx.execute("UPDATE gmail_backfill_windows
+       SET status='split' WHERE id=?1 AND status='pending'",[window.id])?;
+    let run_id:i64=tx.query_row(
+        "SELECT run_id FROM gmail_backfill_windows WHERE id=?1",[window.id],
+        |r|r.get(0))?;
+    for (from,until) in [(window.from,midpoint),(midpoint,window.until)]{
+        tx.execute("INSERT INTO gmail_backfill_windows
+         (run_id,start_epoch,end_epoch,depth,status)
+         VALUES(?1,?2,?3,?4,'pending')",
+         params![run_id,from,until,window.depth+1])?;
+    }
+    tx.commit()?;
+    Ok(true)
+}
+fn backfill_counts(db:&rusqlite::Connection,run:i64)
+    ->rusqlite::Result<(i64,i64,i64)>{
+    let mut result=[0i64;3];
+    for (i,status) in ["pending","blocked","completed"].iter().enumerate(){
+        result[i]=db.query_row(
+            "SELECT COUNT(*) FROM gmail_backfill_windows WHERE run_id=?1 AND status=?2",
+            params![run,status],|r|r.get(0))?;
+    }
+    Ok((result[0],result[1],result[2]))
+}
+fn finalize_backfill_if_complete(db:&rusqlite::Connection,run:&BackfillRun,
+    now:chrono::DateTime<Utc>)->rusqlite::Result<bool>{
+    let (pending,blocked,_)=backfill_counts(db,run.id)?;
+    if pending>0 || blocked>0{return Ok(false)}
+    let tx=db.unchecked_transaction()?;
+    let finished=Utc.timestamp_opt(run.until,0).single()
+        .expect("Unix timestamp from current UTC instant").to_rfc3339();
+    tx.execute("UPDATE gmail_backfill_runs
+       SET status='completed',finished_at=?2 WHERE id=?1 AND status='running'",
+       params![run.id,now.to_rfc3339()])?;
+    for (key,value) in [
+      ("gmail_last_sync",finished.as_str()),
+      ("gmail_catchup_checkpoint_version","3"),
+      ("gmail_last_scan_truncated","false"),
+    ]{
+        tx.execute("INSERT INTO settings(key,value) VALUES(?1,?2)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,value])?;
+    }
+    tx.commit()?;
+    Ok(true)
+}
 async fn sync_catchup(state:&AppState)->ApiResult<SyncSummary>{
     ensure_personal_database(state)?;
-    let plan={
+    let run={
         let db=lock(state)?;
-        let plan=read_catchup_plan(&db,Utc::now())?;
-        db.execute("INSERT INTO settings(key,value) VALUES('gmail_last_attempt',?1)
-            ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            [Utc::now().to_rfc3339()])?;
-        plan
+        db.execute("INSERT INTO settings(key,value)
+             VALUES('gmail_last_attempt',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+             [Utc::now().to_rfc3339()])?;
+        start_or_resume_backfill(&db,state,Utc::now())?
     };
-    let outcome=sync_inner(state,plan.days,false).await?;
-    {
+    let mut total=SyncSummary{
+        scanned:0,reprocessed:0,pending_added:0,skipped:0,duplicates:0,
+        income_candidates_added:0,expense_candidates_added:0,
+        truncated:false,diagnostics:BTreeMap::new(),
+    };
+    for _ in 0..BACKFILL_WINDOWS_PER_TICK{
+        let window={
+            let db=lock(state)?;
+            next_backfill_window(&db,run.id)?
+        };
+        let Some(window)=window else{break};
+        let query=window_query(state,&window);
+        let scanned=sync_query(state,run.days,false,Some(&query)).await?;
+        total.scanned+=scanned.scanned;
+        total.reprocessed+=scanned.reprocessed;
+        total.pending_added+=scanned.pending_added;
+        total.skipped+=scanned.skipped;
+        total.duplicates+=scanned.duplicates;
+        total.income_candidates_added+=scanned.income_candidates_added;
+        total.expense_candidates_added+=scanned.expense_candidates_added;
+        for (name,value) in scanned.diagnostics {
+            *total.diagnostics.entry(name).or_default()+=value;
+        }
         let db=lock(state)?;
-        mark_scan_outcome(&db,Utc::now(),&outcome,&plan)?;
+        if complete_or_split_window(&db,&window,scanned.truncated)?{
+            total.truncated=true;
+        }
     }
-    Ok(outcome)
+    let db=lock(state)?;
+    let completed=finalize_backfill_if_complete(&db,&run,Utc::now())?;
+    if !completed{
+        let (pending,blocked,_)=backfill_counts(&db,run.id)?;
+        // This flag indicates incomplete coverage; the active run's precise
+        // progress appears in Gmail status, including blocked high-density
+        // intervals smaller than one second.
+        db.execute("INSERT INTO settings(key,value)
+             VALUES('gmail_last_scan_truncated',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+             [if blocked>0{"true"}else{"false"}])?;
+        total.truncated=pending>0||blocked>0;
+    }
+    Ok(total)
 }
 
 pub async fn sync_inner(state:&AppState, days:u16, reprocess:bool)->ApiResult<SyncSummary>{
+    sync_query(state,days,reprocess,None).await
+}
+async fn sync_query(state:&AppState, days:u16,reprocess:bool,
+    absolute_query:Option<&str>)->ApiResult<SyncSummary>{
     if !(7..=AUTO_MAX_LOOKBACK_DAYS).contains(&days) ||
          (reprocess && !matches!(days,7|30)){
         return Err(invalid("Automated scan must cover 7–365 days; reprocess is restricted to 7/30 days"))
@@ -537,7 +771,9 @@ pub async fn sync_inner(state:&AppState, days:u16, reprocess:bool)->ApiResult<Sy
         .map_err(|_|problem(StatusCode::CONFLICT,"Gmail sync is already running"))?;
     let token=state.gmail.authorized_token().await?;
     let filters=state.gmail.senders.iter().map(|s|format!("from:{s}")).collect::<Vec<_>>().join(" ");
-    let query=format!("{{{filters}}} newer_than:{days}d");
+    let query=if let Some(query)=absolute_query {
+        query.to_string()
+    }else{format!("{{{filters}}} newer_than:{days}d")};
     let mut cursor:Option<String>=None;
     let mut result=SyncSummary{
         scanned:0,reprocessed:0,pending_added:0,skipped:0,duplicates:0,
@@ -752,6 +988,162 @@ pub fn spawn_poll(state:AppState){
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn large_gmail_window_splits_and_resumes_without_advancing_checkpoint(){
+        let db=rusqlite::Connection::open_in_memory().unwrap();
+        crate::schema_version::initialize_versioned(&db,std::path::Path::new(":memory:")).unwrap();
+        let from=1_700_000_000i64;
+        let until=from+BACKFILL_SPAN_SECONDS;
+        db.execute("INSERT INTO gmail_backfill_runs
+          (start_epoch,end_epoch,lookback_days,sender_fingerprint,status,created_at)
+          VALUES(?1,?2,7,'test-only','running','2026-11-17T00:00:00Z')",
+          params![from,until]).unwrap();
+        let run_id=db.last_insert_rowid();
+        create_windows(&db,run_id,from,until).unwrap();
+        let parent=next_backfill_window(&db,run_id).unwrap().unwrap();
+        assert_eq!((parent.from,parent.until),(from,until));
+        assert!(complete_or_split_window(&db,&parent,true).unwrap());
+        let (pending,blocked,completed)=backfill_counts(&db,run_id).unwrap();
+        assert_eq!((pending,blocked,completed),(2,0,0));
+        let run=BackfillRun{id:run_id,from,until,days:7,
+           sender_fingerprint:"test-only".into()};
+        let now=Utc.timestamp_opt(until+10,0).single().unwrap();
+        assert!(!finalize_backfill_if_complete(&db,&run,now).unwrap());
+        let checkpoint:Option<String>=db.query_row(
+            "SELECT value FROM settings WHERE key='gmail_last_sync'",
+            [],|r|r.get(0)).optional().unwrap();
+        assert!(checkpoint.is_none());
+        // Simulated process restart: progress is loaded from SQLite, not
+        // from an ephemeral Gmail pagination token.
+        let second=next_backfill_window(&db,run_id).unwrap().unwrap();
+        complete_or_split_window(&db,&second,false).unwrap();
+        let third=next_backfill_window(&db,run_id).unwrap().unwrap();
+        assert_ne!(second.id,third.id);
+        assert!(!finalize_backfill_if_complete(&db,&run,now).unwrap());
+        complete_or_split_window(&db,&third,false).unwrap();
+        assert!(finalize_backfill_if_complete(&db,&run,now).unwrap());
+        let watermark:String=db.query_row(
+            "SELECT value FROM settings WHERE key='gmail_last_sync'",
+            [],|r|r.get(0)).unwrap();
+        assert_eq!(watermark,Utc.timestamp_opt(until,0).single().unwrap().to_rfc3339());
+        let version:String=db.query_row(
+            "SELECT value FROM settings WHERE key='gmail_catchup_checkpoint_version'",
+            [],|r|r.get(0)).unwrap();
+        assert_eq!(version,"3");
+    }
+    #[test]
+    fn mail_flood_in_one_second_blocks_full_sync_claim(){
+        let db=rusqlite::Connection::open_in_memory().unwrap();
+        crate::schema_version::initialize_versioned(&db,std::path::Path::new(":memory:")).unwrap();
+        let start=1_700_100_000;
+        db.execute("INSERT INTO gmail_backfill_runs
+            (start_epoch,end_epoch,lookback_days,sender_fingerprint,status,created_at)
+            VALUES(?1,?2,7,'test-only','running','2026-11-17T00:00:00Z')",
+            params![start,start+1]).unwrap();
+        let id=db.last_insert_rowid();
+        create_windows(&db,id,start,start+1).unwrap();
+        let dense=next_backfill_window(&db,id).unwrap().unwrap();
+        assert!(complete_or_split_window(&db,&dense,true).unwrap());
+        assert_eq!(backfill_counts(&db,id).unwrap(),(0,1,0));
+        let run=BackfillRun{id,from:start,until:start+1,days:7,
+            sender_fingerprint:"test-only".into()};
+        assert!(!finalize_backfill_if_complete(&db,&run,Utc::now()).unwrap());
+    }
+    #[test]
+    fn backfill_window_boundaries_cover_every_second_exactly_once(){
+        let db=rusqlite::Connection::open_in_memory().unwrap();
+        crate::schema_version::initialize_versioned(&db,std::path::Path::new(":memory:")).unwrap();
+        let first=1_700_300_000;
+        let last=first+BACKFILL_SPAN_SECONDS*2+21;
+        db.execute("INSERT INTO gmail_backfill_runs
+            (start_epoch,end_epoch,lookback_days,sender_fingerprint,status,created_at)
+            VALUES(?1,?2,21,'test-only','running','2026-11-17T00:00:00Z')",
+            params![first,last]).unwrap();
+        let id=db.last_insert_rowid();
+        create_windows(&db,id,first,last).unwrap();
+        let mut stmt=db.prepare("SELECT start_epoch,end_epoch FROM gmail_backfill_windows
+            WHERE run_id=?1 ORDER BY start_epoch").unwrap();
+        let windows=stmt.query_map([id],|r|
+            Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(windows.len(),3);
+        assert_eq!(windows.first().unwrap().0,first);
+        assert_eq!(windows.last().unwrap().1,last);
+        for pair in windows.windows(2){
+            assert_eq!(pair[0].1,pair[1].0);
+        }
+    }
+    #[test]
+    fn synthetic_1200_emails_are_all_covered_by_incremental_partitioning(){
+        let db=rusqlite::Connection::open_in_memory().unwrap();
+        crate::schema_version::initialize_versioned(&db,std::path::Path::new(":memory:")).unwrap();
+        let start=1_701_000_000i64;
+        let end=start+BACKFILL_SPAN_SECONDS;
+        db.execute("INSERT INTO gmail_backfill_runs
+            (start_epoch,end_epoch,lookback_days,sender_fingerprint,status,created_at)
+            VALUES(?1,?2,7,'test','running','2026-11-17T00:00:00Z')",
+            params![start,end]).unwrap();
+        let run_id=db.last_insert_rowid();
+        create_windows(&db,run_id,start,end).unwrap();
+        let times=(0..1_200).map(|idx|start+(idx as i64)*503)
+            .collect::<Vec<_>>();
+        assert!(times.iter().all(|at|*at<end));
+        let mut seen=std::collections::BTreeSet::new();
+        let mut turns=0;
+        let run=BackfillRun{id:run_id,from:start,until:end,days:7,sender_fingerprint:"test".into()};
+        let now=Utc.timestamp_opt(end+100,0).single().unwrap();
+        while let Some(window)=next_backfill_window(&db,run_id).unwrap(){
+            turns+=1;
+            assert!(turns<100);
+            let matching=times.iter().enumerate().filter(|(_,ts)|
+                **ts>=window.from && **ts<window.until).collect::<Vec<_>>();
+            let truncated=matching.len()>MAX_PAGES*MAX_PER_PAGE;
+            for (id,_) in matching.into_iter().take(MAX_PAGES*MAX_PER_PAGE){
+                seen.insert(id);
+            }
+            complete_or_split_window(&db,&window,truncated).unwrap();
+            if truncated{
+                assert!(!finalize_backfill_if_complete(&db,&run,now).unwrap());
+            }
+        }
+        assert!(turns>1);
+        assert_eq!(seen.len(),1_200);
+        assert_eq!(backfill_counts(&db,run_id).unwrap().1,0);
+        assert!(finalize_backfill_if_complete(&db,&run,now).unwrap());
+    }
+    #[test]
+    fn incomplete_run_survives_db_close_and_reopen(){
+        let folder=std::env::temp_dir().join(format!("pg-gmail-recovery-{:016x}",rand::random::<u64>()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file=folder.join("test.sqlite3");
+        let db=rusqlite::Connection::open(&file).unwrap();
+        crate::schema_version::initialize_versioned(&db,&file).unwrap();
+        let from=1_700_700_000i64;
+        let end=from+BACKFILL_SPAN_SECONDS;
+        db.execute("INSERT INTO gmail_backfill_runs
+           (start_epoch,end_epoch,lookback_days,sender_fingerprint,status,created_at)
+           VALUES(?1,?2,7,'test','running','2026-11-17T00:00:00Z')",
+           params![from,end]).unwrap();
+        let id=db.last_insert_rowid();
+        create_windows(&db,id,from,end).unwrap();
+        let parent=next_backfill_window(&db,id).unwrap().unwrap();
+        complete_or_split_window(&db,&parent,true).unwrap();
+        let done=next_backfill_window(&db,id).unwrap().unwrap();
+        complete_or_split_window(&db,&done,false).unwrap();
+        drop(db);
+        let reopened=rusqlite::Connection::open(&file).unwrap();
+        let current=next_backfill_window(&reopened,id).unwrap().unwrap();
+        assert_ne!(current.id,done.id);
+        let checkpoint:Option<String>=reopened.query_row(
+            "SELECT value FROM settings WHERE key='gmail_last_sync'",
+            [],|r|r.get(0)).optional().unwrap();
+        assert!(checkpoint.is_none());
+        let run=BackfillRun{id,from,until:end,days:7,sender_fingerprint:"test".into()};
+        complete_or_split_window(&reopened,&current,false).unwrap();
+        assert!(finalize_backfill_if_complete(&reopened,&run,Utc::now()).unwrap());
+        drop(reopened);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
     #[test]
     fn refresh_credentials_bind_to_the_google_client_without_exposing_secrets(){
         let saved=bind_refresh("secret-placeholder","web-client-A");

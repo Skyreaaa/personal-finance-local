@@ -37,7 +37,9 @@ tunnel or directly deploy it as SaaS.
 
 ## SQLite schema version
 
-- The first application-managed baseline is **PRAGMA user_version = 1**.
+- The first application-managed baseline was schema v1. The current
+  version is **PRAGMA user_version = 2**, which adds persistent
+  gmail_backfill_runs and gmail_backfill_windows tables.
 - During startup, Pennyglide rejects unknown future schema versions
   **before** attempting to initialize any tables.
 - Existing unversioned (version 0) Rust databases that already contain
@@ -50,18 +52,17 @@ tunnel or directly deploy it as SaaS.
   failures can roll back the entire initialization/migration.
 - Fresh databases do not generate redundant pre-upgrade backups.
   Existing version 1 databases are re-opened without reseeding data.
-- A schema_migrations table records baseline version and timestamp.
-  Future schema changes must explicitly increment LATEST_VERSION and
-  include tested forward migration scripts; existing v1 is a
-  compatibility **foundation**, not a claim that upgrades across
-  arbitrary future versions are already supported.
+- A schema_migrations table records version and timestamp. Explicit
+  v1-to-v2 migration records are now tested. Future schema changes must
+  increment LATEST_VERSION and include tested forward migrations;
+  this is not a claim of arbitrary future-version compatibility.
 - Backup files contain raw financial records and are NOT encrypted.
   Store only in a protected local location. Google OAuth credentials
   in Windows Credential Manager are not included.
 
 ## Verified tests
 
-- Rust unit tests: schema v0 to v1, future-version rejection,
+- Rust unit tests: schema v0/v1 to v2, future-version rejection,
   no duplicate demo fixture seeding, backup integrity, old-schema
   snapshot preservation, and token-format checks.
 - Isolated HTTP end-to-end: direct backend request without token

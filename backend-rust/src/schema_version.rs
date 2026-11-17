@@ -9,7 +9,7 @@ use std::{
     io::Write,
     path::{Path,PathBuf}
 };
-pub const LATEST_VERSION:i64=1;
+pub const LATEST_VERSION:i64=2;
 
 fn initialized_legacy_schema(db:&Connection)->rusqlite::Result<bool>{
     let exists=db.query_row(
@@ -78,10 +78,36 @@ pub fn initialize_versioned(db:&Connection,path:&Path)->Result<(),Box<dyn Error>
                applied_at TEXT NOT NULL,
                description TEXT NOT NULL
              );")?;
-        if version<LATEST_VERSION{
+        if version<2 {
+            db.execute_batch(
+               "CREATE TABLE IF NOT EXISTS gmail_backfill_runs(
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  start_epoch INTEGER NOT NULL,
+                  end_epoch INTEGER NOT NULL,
+                  lookback_days INTEGER NOT NULL,
+                  sender_fingerprint TEXT NOT NULL,
+                  status TEXT NOT NULL CHECK(status IN ('running','completed','superseded')),
+                  created_at TEXT NOT NULL,
+                  finished_at TEXT,
+                  CHECK(end_epoch>start_epoch)
+                );
+                CREATE INDEX IF NOT EXISTS ix_gmail_backfill_runs_status
+                  ON gmail_backfill_runs(status,id);
+                CREATE TABLE IF NOT EXISTS gmail_backfill_windows(
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  run_id INTEGER NOT NULL REFERENCES gmail_backfill_runs(id),
+                  start_epoch INTEGER NOT NULL,
+                  end_epoch INTEGER NOT NULL,
+                  depth INTEGER NOT NULL DEFAULT 0,
+                  status TEXT NOT NULL CHECK(status IN ('pending','completed','split','blocked')),
+                  CHECK(end_epoch>start_epoch)
+                );
+                CREATE INDEX IF NOT EXISTS ix_gmail_backfill_windows_pending
+                  ON gmail_backfill_windows(run_id,status,start_epoch);"
+            )?;
             db.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at,description)
-                 VALUES(?1,?2,'Legacy schema baseline and Gmail catch-up readiness')",
-                 rusqlite::params![LATEST_VERSION,Utc::now().to_rfc3339()])?;
+                 VALUES(2,?1,'Durable partitioned Gmail backfill windows')",
+                 [Utc::now().to_rfc3339()])?;
             db.pragma_update(None,"user_version",LATEST_VERSION)?;
         }
         Ok(())
@@ -148,7 +174,7 @@ mod tests{
             INSERT INTO settings(key,value) VALUES
               ('initialized','true'),('data_mode','personal'),('account_balance','25000');").unwrap();
         initialize_versioned(&db,&file).unwrap();
-        assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),LATEST_VERSION);
         let transactions_exists:i64=db.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE name='transactions'",[],|r|r.get(0)).unwrap();
         assert_eq!(transactions_exists,1);
@@ -159,6 +185,32 @@ mod tests{
             WHERE name='investment_participants'",[],|r|r.get(0)).unwrap();
         assert_eq!(old_tables,0);
         drop(legacy);drop(db);
+        fs::remove_dir_all(folder).unwrap();
+    }
+    #[test]
+    fn v1_upgrade_creates_verified_snapshot_and_durable_window_tables(){
+        let folder=std::env::temp_dir().join(format!("pg-backfill-v2-{:016x}",random::<u64>()));
+        fs::create_dir_all(&folder).unwrap();
+        let path=folder.join("before.sqlite3");
+        let db=Connection::open(&path).unwrap();
+        crate::initialize(&db).unwrap();
+        db.pragma_update(None,"user_version",1).unwrap();
+        db.execute("INSERT INTO transactions(source_id,date,merchant,amount,kind,method,category)
+          VALUES('old-v1-expense','2026-11-14','Old expense',22000,'expense','Cash','Other')",[]).unwrap();
+        initialize_versioned(&db,&path).unwrap();
+        let v:i64=db.query_row("PRAGMA user_version",[],|r|r.get(0)).unwrap();
+        assert_eq!(v,LATEST_VERSION);
+        let windows:i64=db.query_row(
+          "SELECT count(*) FROM sqlite_master WHERE name='gmail_backfill_windows'",
+          [],|r|r.get(0)).unwrap();
+        assert_eq!(windows,1);
+        let backup=fs::read_dir(folder.join("backups")).unwrap().next().unwrap().unwrap().path();
+        let original=Connection::open(&backup).unwrap();
+        let preserved:i64=original.query_row(
+          "SELECT amount FROM transactions WHERE source_id='old-v1-expense'",
+          [],|r|r.get(0)).unwrap();
+        assert_eq!(preserved,22000);
+        drop(original);drop(db);
         fs::remove_dir_all(folder).unwrap();
     }
     #[test]

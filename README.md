@@ -202,6 +202,23 @@ API endpoints return HTTP 409, and the optional EOD poller stops.
 re-enabling. No actual brokerage connection or money transfer is implied.
 See [Investments Ledger](docs/INVESTMENTS_LEDGER.md).
 
+## Release-readiness audit (private alpha)
+
+The application is NOT yet ready for public SaaS or Windows distribution.
+An audit of all 26 currently reachable commits across three private branches
+scanned 197 historical file versions and found only example OAuth placeholders
+among high-confidence secret patterns. The frontend package audit reported
+no vulnerabilities, but GitHub Dependabot alerts are disabled and RustSec
+must still be verified. A clean Linux frozen pnpm installation and React build now pass after
+approving only the required esbuild lifecycle script. Windows remains
+untested. A manual-only GitHub Actions workflow defines
+locked Rust/React tests, package advisory checks and a Windows smoke build
+without automatically consuming private Actions minutes.
+
+See [Security Review](docs/SECURITY_REVIEW_PRIVATE_ALPHA_2026-11.md),
+[Tauri Release Readiness](docs/TAURI_RELEASE_READINESS.md) and
+[Windows Validation Runbook](docs/WINDOWS_VALIDATION_RUNBOOK.md).
+
 ## Offline Gmail catch-up and local security (Private Alpha)
 
 Pennyglide can be turned off with the laptop. When the Rust API restarts
@@ -209,8 +226,11 @@ and the user's Gmail consent and sender allowlist are still valid, a
 read-only catch-up checks notification emails since the last fully
 completed scan. Recognized transactions remain **pending for manual
 approval**; no real bank transfers are executed. The initial/first-upgrade
-scan covers 90 days, later downtime catch-up supports at most 365 days,
-and truncated 500-message scans are explicitly flagged. See
+scan covers 90 days, and later downtime catch-up supports at most 365 days.
+The new SQLite schema v2 backfill splits overloaded 500-message listings
+into durable shorter time windows and resumes across server restarts. A
+blocked unsplittable interval is flagged instead of marking the Gmail
+history complete. See
 [Gmail Offline Catch-Up](docs/GMAIL_OFFLINE_CATCHUP.md).
 
 Sensitive API routes now require a per-start local Rust token injected by

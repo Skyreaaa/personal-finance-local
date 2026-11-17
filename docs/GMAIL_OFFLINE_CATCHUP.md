@@ -13,8 +13,10 @@ the offline period using the user's existing read-only Gmail authorization.
    allowlist exist. It makes **no Gmail API requests** otherwise.
 3. If configured, it computes a search lookback from the previous
    **fully completed** Gmail scan, including about two overlap days.
-   It checks immediately on startup and then every 3 minutes while
-   the process stays open.
+   The Rust backend creates a persistent SQLite recovery run with
+   fixed UTC start/end timestamps. It checks on startup, then every
+   three minutes while the process stays open. After restart, an
+   incomplete run resumes from its saved pending windows.
 4. The initial scan (or first scan after upgrading an older version
    with unreliable checkpoint semantics) conservatively rechecks the
    most recent **90 days**. Subsequent automatic catch-up lookbacks
@@ -39,11 +41,25 @@ the offline period using the user's existing read-only Gmail authorization.
   without notification email, unrecognized bank templates, deleted mail,
   other mail accounts and messages not matching the sender allowlist
   cannot be recovered automatically.
-- Each scan is bounded to **5 pages x 100 matching emails = 500 IDs**.
-  If more matching messages remain, the report is marked truncated,
-  the successful checkpoint is not advanced, and the UI warns that
-  the history is incomplete. Large-volume historical backfills need
-  later incremental windowing before claiming complete coverage.
+- Automatic backfill partitions the frozen recovery range into windows
+  of up to seven days. Each window fetches at most **5 pages x 100
+  matching emails = 500 IDs** in one attempt. If the listing contains
+  more than 500, that window is split into two shorter UTC windows;
+  the split children are queued persistently and retried on later ticks.
+  Up to three windows are processed per scheduled pass to bound load.
+- Search queries use fixed Unix-epoch after/before bounds rather than
+  expiring Gmail page tokens. A window is marked completed only after
+  every listing page in that bounded interval is examined. Replays after
+  failure are safe because gmail_seen and transaction source IDs
+  deduplicate previously seen records.
+- **Only when ALL windows complete** does the saved last-completed
+  checkpoint advance to the frozen recovery range end. Messages
+  arriving after that timestamp are included in a future run.
+- Exception: more than 500 matching messages in a roughly one-second
+  interval cannot be split further by the chosen Gmail search time
+  precision. Such intervals are marked blocked, prominently shown
+  in status, and NEVER counted as completed. Reconcile against
+  official bank statements; do not claim complete recovery.
 - No email body is persisted. Gmail remains READ-ONLY; no mailbox
   changes are made by the import code.
 - New pending records do not affect financial totals until explicitly
@@ -70,12 +86,18 @@ Manual scans remain restricted to **7/30/90 days**, while parser
 reprocessing remains restricted to 7/30 days. Manual partial windows
 do not falsely advance the automatic full-coverage checkpoint.
 
-## Future improvement before public release
+## Release verification still required
 
-Implement date-partitioned incremental backfill for mailboxes with
-over 500 bank notifications in the chosen window. Currently the app
-retries and makes the limitation explicit rather than silently
-marking an incomplete history as synchronized.
+Partitioned incremental backfill is implemented and unit-tested with
+1,200 synthetic message timestamps, crash/resume SQLite window state,
+and an unsplittable one-second flood. This does not validate actual
+Gmail server query boundary semantics, API rate-limit behavior, bank
+notification formats, or the user's Google OAuth consent flow.
+These require authorized real-environment verification before release.
 
-This feature is tested with synthetic timestamps and SQLite fixtures;
-**no real user's Gmail mailbox has been scanned in the isolated tests**.
+Manual Scan Gmail now remains a one-shot 7/30/90-day scan with a
+500-ID page budget; the persisted incremental backfill is specifically
+the automatic startup/scheduled workflow. Both paths retain the
+manual transaction approval gate.
+
+**No real user's Gmail mailbox was accessed in isolated tests.**

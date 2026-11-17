@@ -106,6 +106,15 @@ export interface GmailStatus {
   senders_configured: boolean; interval_minutes: number; last_sync: string | null;
   last_attempt?:string|null;last_scan_truncated?:boolean;
   last_scan_window_days?:number|null;catchup_next_window_days?:number|null;
+  backfill_progress?:null|{
+    state:'in_progress'|'needs_attention';
+    pending_windows:number;
+    blocked_windows:number;
+    completed_windows:number;
+    split_windows:number;
+    range_start:string|null;
+    range_end:string|null;
+  };
   history_gap_uncovered?:boolean;initial_coverage_notice?:string|null;
   pending: number; last_error: string | null; message: string;
   reconnect_required?:boolean;

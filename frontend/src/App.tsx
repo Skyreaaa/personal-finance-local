@@ -820,10 +820,24 @@ export default function App() {
         <DetailRow label="Last scan attempt" value={gmailStatus?.last_attempt ? new Date(gmailStatus.last_attempt).toLocaleString() : 'None'} />
         <DetailRow label="Upcoming automatic scan window" value={gmailStatus?.catchup_next_window_days ?
           String(gmailStatus.catchup_next_window_days)+' days with overlap' : 'Waiting for local data'} />
+        {gmailStatus?.backfill_progress && <>
+          <DetailRow label="Offline Gmail recovery" value={
+            gmailStatus.backfill_progress.state==='needs_attention'
+              ? 'Needs attention' : 'In progress'} />
+          <DetailRow label="Backfill completed windows" value={String(gmailStatus.backfill_progress.completed_windows)} />
+          <DetailRow label="Backfill remaining windows" value={String(gmailStatus.backfill_progress.pending_windows)} />
+          {gmailStatus.backfill_progress.split_windows>0 && <p className="gmail-help">
+            Dense periods are being divided into smaller time windows. Already-seen Gmail messages are deduplicated.
+          </p>}
+          {gmailStatus.backfill_progress.blocked_windows>0 && <p className="gmail-error" role="status">
+            Some high-volume time windows could not be divided further. The scan checkpoint has NOT advanced.
+            Use official bank records to reconcile missing transactions.
+          </p>}
+        </>}
         <DetailRow label="Pending review" value={String(gmailStatus?.pending ?? 0)} />
         {gmailStatus?.last_scan_truncated && <p className="gmail-error" role="status">
-          Gmail scan was incomplete: there were more messages than the current pagination budget.
-          The last completed checkpoint was not advanced. Review import status and retry.
+          Gmail scan coverage is incomplete. Automatic history recovery continues using smaller
+          windows where possible; the last fully completed checkpoint is unchanged.
         </p>}
         {gmailStatus?.history_gap_uncovered && <p className="gmail-error" role="status">
           An offline period exceeded the 365-day automated history limit. Older messages may be missing;

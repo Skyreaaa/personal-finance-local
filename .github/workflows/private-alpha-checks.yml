@@ -1,0 +1,76 @@
+# Manual-only to avoid incurring private repository Actions minutes unexpectedly.
+name: Pennyglide Private Alpha Checks
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  rust-tests:
+    name: Rust tests (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check toolchain
+        run: rustc --version && cargo --version
+      - name: Test locked Rust dependencies
+        working-directory: backend-rust
+        run: cargo test --locked
+
+  frontend:
+    name: React build and npm security audit (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: corepack enable
+      - name: Install exact locked dependencies
+        working-directory: frontend
+        run: corepack pnpm install --frozen-lockfile
+      - name: TypeScript and production build
+        working-directory: frontend
+        run: corepack pnpm run build
+      - name: Ensure local auth credentials are not bundled
+        shell: bash
+        run: |
+          if grep -R -E 'x-pennyglide-local-token|PENNYGLIDE_LOCAL_AUTH_FILE' frontend/dist/assets/*.js; then
+            echo "Sensitive local proxy strings appeared in browser bundle" >&2
+            exit 1
+          fi
+      - name: Audit installed packages
+        working-directory: frontend
+        run: corepack pnpm audit --audit-level high
+
+  rustsec-advisories:
+    name: RustSec advisory scan (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cargo-audit with locked dependencies
+        run: cargo install cargo-audit --locked
+      - name: Audit Rust dependency lockfile
+        run: cargo audit --file backend-rust/Cargo.lock
+
+  windows-compile:
+    name: Windows build smoke (no real OAuth or installer)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: corepack enable
+      - name: Test Rust on Windows
+        working-directory: backend-rust
+        run: cargo test --locked
+      - name: Install and build frontend on Windows
+        working-directory: frontend
+        run: |
+          corepack pnpm install --frozen-lockfile
+          corepack pnpm run build
