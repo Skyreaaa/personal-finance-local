@@ -14,12 +14,13 @@ general public desktop distribution.
    Google OAuth's GET-only callback navigation is narrowly exempted
    from the cross-site navigation check; its state validation is unchanged.
    Responses include no-store, nosniff and no-referrer headers.
-3. **This is browser-origin mitigation, not user authentication.**
-   A locally installed malicious process can forge HTTP headers and access
-   the loopback-only API. The app MUST NOT expose its Rust API via a public
-   tunnel or the internet. Public distribution needs an authenticated
-   application boundary, stronger local-client origin isolation and
-   permissions, and security review.
+3. A per-process random local API token is now required for sensitive
+   endpoints. The Vite Node proxy reads the token from an ignored local file,
+   never from React browser code. This reduces direct unauthenticated local
+   access, but is **NOT** strong user authentication: another local process
+   running with the same Windows account could read the token file or forge
+   browser headers. Do not expose Rust as a public internet service.
+   See [LOCAL_SECURITY_AND_MIGRATIONS.md](LOCAL_SECURITY_AND_MIGRATIONS.md).
 4. Downloadable consistent SQLite snapshots are available in Reports for
    the personal workspace. SQLite online Backup API captures committed
    WAL changes and converts the output to one portable SQLite file.
@@ -75,12 +76,17 @@ tested on the user's Windows laptop.
 ### Critical — before a public download or open source release
 
 - [ ] Review entire Git history and binary assets for secrets (not just HEAD).
-- [ ] Audit local authentication/trust boundary, unauthorized access from
-      other local processes, downloads, and privilege separation for Tauri.
+- [x] Add development-mode server-only local API handshake; tested through
+      actual Vite proxy and Rust request/response path.
+- [ ] Audit same-user local processes, token file ACLs, authenticated Tauri
+      IPC, downloads and privilege separation for public desktop users.
 - [ ] Obtain a clean Windows installation and restore test on a separate
       account/device; verify browser-origin and Gmail OAuth behavior.
-- [ ] Define a versioned SQLite migration strategy, upgrade/rollback and
-      automatic pre-upgrade recovery backup before any schema rewrite.
+- [x] Establish version 1 SQLite schema baseline, atomic initialization,
+      automatic private pre-upgrade snapshot for legacy Rust databases and
+      future-version rejection. Rollback-on-failure is tested.
+- [ ] Add explicit forward migrations for all future schema releases and
+      a tested Windows rollback/recovery drill.
 - [ ] Test a clean frontend installation with lockfile and approved esbuild
       lifecycle script policy. Rust locked build passes; React production
       build passes with existing dependencies, but frozen offline pnpm
@@ -113,5 +119,16 @@ but stopped on the build-script approval policy for esbuild 0.25.12;
 this was NOT bypassed. Reproduce a clean Windows install and explicitly
 review the necessary esbuild build script before closing this blocker.
 
-No public visibility switch, production upload, key sharing, data
-migration or cloud service has been executed in this hardening pass.
+## Next private-alpha increment
+
+The read-only Gmail poller now catches up automatically after a laptop restart,
+using the last **fully completed** checkpoint with overlap, a first-upgrade
+90-day conservative scan and a 365-day maximum. The 500-message pagination
+limit is surfaced as incomplete rather than falsely marking synchronization
+done. Messages become pending candidates until user approval; no bank balance
+or transaction is silently changed. See
+[GMAIL_OFFLINE_CATCHUP.md](GMAIL_OFFLINE_CATCHUP.md).
+
+No public visibility switch, production upload, Gmail credential sharing,
+user-database modification or cloud service has been executed in this
+hardening pass. Local migration code was tested only against synthetic DBs.

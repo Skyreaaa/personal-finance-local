@@ -99,6 +99,9 @@ export type Drawer = 'balance' | 'reserved' | 'score' | 'sync' | 'cashflow' | 'c
 export interface GmailStatus {
   enabled: boolean; mode: string; connected: boolean; configured: boolean; personal_mode: boolean;
   senders_configured: boolean; interval_minutes: number; last_sync: string | null;
+  last_attempt?:string|null;last_scan_truncated?:boolean;
+  last_scan_window_days?:number|null;catchup_next_window_days?:number|null;
+  history_gap_uncovered?:boolean;initial_coverage_notice?:string|null;
   pending: number; last_error: string | null; message: string;
   reconnect_required?:boolean;
   last_recorded_gmail_transaction?:string | null;

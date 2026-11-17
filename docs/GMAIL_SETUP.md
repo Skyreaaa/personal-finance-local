@@ -88,10 +88,15 @@ Terminal B (frontend):
 Open http://127.0.0.1:9999 then select the EMAIL IMPORT card. Choose Connect Gmail
 with Google OAuth; complete consent at Google's website.
 
-After redirect, choose Scan Gmail now. The backend polls every 3 minutes after you
-have authorized Gmail and configured real sender addresses; there is no first-run
-background scan before consent. It scans up to 500 recent matching messages per run
-and returns a truncated warning if the limit is reached. Normal scans cover the last 90 days.
+After redirect, choose Scan Gmail now. When the backend starts again after
+the laptop was off, it also performs an automatic read-only Gmail catch-up if
+OAuth credentials and the verified sender allowlist are present, then polls
+every 3 minutes. No Gmail network requests occur without consent.
+The automatic scan window is based on the last fully completed checkpoint,
+with a small overlap and a 365-day cap; first run checks the last 90 days.
+Each scan is limited to 500 matching messages. Truncated scans NEVER
+advance the completed checkpoint. See [GMAIL_OFFLINE_CATCHUP.md](GMAIL_OFFLINE_CATCHUP.md)
+for coverage warnings, limits and the required manual approval of candidates.
 
 After any scan, Data sources shows a privacy-safe breakdown of why emails were skipped:
 sender mismatch, unavailable text/HTML body, unrecognized success status,

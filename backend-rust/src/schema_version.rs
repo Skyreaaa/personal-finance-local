@@ -1,0 +1,173 @@
+//! Versioned, all-or-nothing SQLite schema initialization with pre-upgrade recovery.
+use crate::{backup_core,initialize};
+use chrono::Utc;
+use rand::random;
+use rusqlite::{Connection,OptionalExtension};
+use std::{
+    error::Error,
+    fs::{self,OpenOptions},
+    io::Write,
+    path::{Path,PathBuf}
+};
+pub const LATEST_VERSION:i64=1;
+
+fn initialized_legacy_schema(db:&Connection)->rusqlite::Result<bool>{
+    let exists=db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings')",
+        [],|r|r.get::<_,i64>(0))? !=0;
+    if !exists{return Ok(false)}
+    let ready:Option<String>=db.query_row(
+        "SELECT value FROM settings WHERE key='initialized'",
+        [],|r|r.get(0)).optional()?;
+    Ok(ready.is_some())
+}
+fn backup_old_database(db:&Connection,path:&Path,old_version:i64)
+    ->Result<PathBuf,Box<dyn Error>>{
+    let bytes=backup_core::snapshot_legacy_bytes(db)?;
+    let parent=path.parent().filter(|p|!p.as_os_str().is_empty())
+        .unwrap_or_else(||Path::new("."));
+    let dir=parent.join("backups");
+    fs::create_dir_all(&dir)?;
+    let filename=format!("Pennyglide_PreUpgrade_v{}_{}_{:016x}.sqlite3",
+        old_version,Utc::now().format("%Y%m%d_%H%M%S"),random::<u64>());
+    let destination=dir.join(filename);
+    let mut options=OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]{
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file=options.open(&destination)?;
+    if let Err(error)=file.write_all(&bytes).and_then(|_|file.sync_all()){
+        drop(file); // Windows cannot delete an open file handle reliably.
+        let _=fs::remove_file(&destination);
+        return Err(Box::new(error))
+    }
+    drop(file);
+    if let Err(error)=backup_core::verify_sqlite_integrity(&destination){
+        let _=fs::remove_file(&destination);
+        return Err(Box::new(error))
+    }
+    Ok(destination)
+}
+/// Rejects newer schemas before changing anything. Creates a verified
+/// private pre-upgrade copy of an existing v0 database, then upgrades atomically.
+pub fn initialize_versioned(db:&Connection,path:&Path)->Result<(),Box<dyn Error>>{
+    let version:i64=db.query_row("PRAGMA user_version",[],|r|r.get(0))?;
+    if version>LATEST_VERSION{
+        return Err(format!(
+            "This Pennyglide database uses schema version {version}; app supports up to {LATEST_VERSION}. Upgrade the app instead of opening or modifying this file."
+        ).into())
+    }
+    if version<0{
+        return Err("SQLite reported an invalid schema version".into())
+    }
+    let backup_needed=version<LATEST_VERSION && initialized_legacy_schema(db)?;
+    // Never create a backup file of a new empty DB. Existing personal v0
+    // databases always require an integrity-checked backup before migrations.
+    if backup_needed{
+        let backup=backup_old_database(db,path,version)?;
+        println!("Pennyglide created a private pre-upgrade recovery snapshot at {}",backup.display());
+    }
+    db.execute_batch("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE")?;
+    let result=(||->rusqlite::Result<()>{
+        initialize(db)?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations(
+               version INTEGER PRIMARY KEY,
+               applied_at TEXT NOT NULL,
+               description TEXT NOT NULL
+             );")?;
+        if version<LATEST_VERSION{
+            db.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at,description)
+                 VALUES(?1,?2,'Legacy schema baseline and Gmail catch-up readiness')",
+                 rusqlite::params![LATEST_VERSION,Utc::now().to_rfc3339()])?;
+            db.pragma_update(None,"user_version",LATEST_VERSION)?;
+        }
+        Ok(())
+    })();
+    match result{
+        Ok(())=>{db.execute_batch("COMMIT")?;Ok(())},
+        Err(error)=>{let _=db.execute_batch("ROLLBACK");Err(Box::new(error))}
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn initializes_schema_once_and_reopens_without_duplicate_seed(){
+        let folder=std::env::temp_dir().join(format!("pg-migrations-{:016x}",random::<u64>()));
+        fs::create_dir_all(&folder).unwrap();
+        let file=folder.join("fresh.sqlite3");
+        let db=Connection::open(&file).unwrap();
+        initialize_versioned(&db,&file).unwrap();
+        let version:i64=db.query_row("PRAGMA user_version",[],|r|r.get(0)).unwrap();
+        assert_eq!(version,LATEST_VERSION);
+        let tx:i64=db.query_row("SELECT COUNT(*) FROM transactions",[],|r|r.get(0)).unwrap();
+        initialize_versioned(&db,&file).unwrap();
+        let after:i64=db.query_row("SELECT COUNT(*) FROM transactions",[],|r|r.get(0)).unwrap();
+        assert_eq!(after,tx);
+        drop(db);
+        fs::remove_dir_all(folder).unwrap();
+    }
+    #[test]
+    fn legacy_v0_upgrade_keeps_data_and_creates_recovery_file(){
+        let folder=std::env::temp_dir().join(format!("pg-upgrade-{:016x}",random::<u64>()));
+        fs::create_dir_all(&folder).unwrap();
+        let file=folder.join("legacy.sqlite3");
+        let db=Connection::open(&file).unwrap();
+        crate::initialize(&db).unwrap();
+        db.execute("INSERT INTO transactions(source_id,date,merchant,amount,kind,method,category)
+            VALUES('prior-user-expense','2026-11-17','Existing expense',25000,'expense','Cash','Other')",[]).unwrap();
+        assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        initialize_versioned(&db,&file).unwrap();
+        let backup_files=fs::read_dir(folder.join("backups")).unwrap()
+            .filter_map(std::result::Result::ok).collect::<Vec<_>>();
+        assert_eq!(backup_files.len(),1);
+        let backup=backup_files[0].path();
+        let old=Connection::open(&backup).unwrap();
+        let old_cost:i64=old.query_row(
+            "SELECT amount FROM transactions WHERE source_id='prior-user-expense'",
+            [],|r|r.get(0)).unwrap();
+        assert_eq!(old_cost,25000);
+        let version:i64=db.query_row("PRAGMA user_version",[],|r|r.get(0)).unwrap();
+        assert_eq!(version,LATEST_VERSION);
+        let kept:i64=db.query_row("SELECT amount FROM transactions WHERE source_id='prior-user-expense'",
+            [],|r|r.get(0)).unwrap();
+        assert_eq!(kept,25000);
+        drop(old);drop(db);
+        fs::remove_dir_all(folder).unwrap();
+    }
+    #[test]
+    fn pre_investments_legacy_database_is_backed_up_and_upgraded(){
+        let folder=std::env::temp_dir().join(format!("pg-older-schema-{:016x}",random::<u64>()));
+        fs::create_dir_all(&folder).unwrap();
+        let file=folder.join("old.sqlite3");
+        let db=Connection::open(&file).unwrap();
+        db.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+            INSERT INTO settings(key,value) VALUES
+              ('initialized','true'),('data_mode','personal'),('account_balance','25000');").unwrap();
+        initialize_versioned(&db,&file).unwrap();
+        assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        let transactions_exists:i64=db.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name='transactions'",[],|r|r.get(0)).unwrap();
+        assert_eq!(transactions_exists,1);
+        let saved=fs::read_dir(folder.join("backups")).unwrap().next().unwrap().unwrap().path();
+        backup_core::verify_sqlite_integrity(&saved).unwrap();
+        let legacy=Connection::open(&saved).unwrap();
+        let old_tables:i64=legacy.query_row("SELECT COUNT(*) FROM sqlite_master
+            WHERE name='investment_participants'",[],|r|r.get(0)).unwrap();
+        assert_eq!(old_tables,0);
+        drop(legacy);drop(db);
+        fs::remove_dir_all(folder).unwrap();
+    }
+    #[test]
+    fn future_version_is_read_only_rejected_without_changes(){
+        let db=Connection::open_in_memory().unwrap();
+        db.pragma_update(None,"user_version",LATEST_VERSION+50).unwrap();
+        assert!(initialize_versioned(&db,Path::new(":memory:")).is_err());
+        let table_count:i64=db.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table'",[],|r|r.get(0)).unwrap();
+        assert_eq!(table_count,0);
+    }
+}

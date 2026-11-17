@@ -190,3 +190,24 @@ restore-to-a-new-file CLI workflow. See
 [Private Alpha Hardening](docs/PRIVATE_ALPHA_HARDENING.md) for tests,
 backup instructions and public-release blockers.
 
+
+## Offline Gmail catch-up and local security (Private Alpha)
+
+Pennyglide can be turned off with the laptop. When the Rust API restarts
+and the user's Gmail consent and sender allowlist are still valid, a
+read-only catch-up checks notification emails since the last fully
+completed scan. Recognized transactions remain **pending for manual
+approval**; no real bank transfers are executed. The initial/first-upgrade
+scan covers 90 days, later downtime catch-up supports at most 365 days,
+and truncated 500-message scans are explicitly flagged. See
+[Gmail Offline Catch-Up](docs/GMAIL_OFFLINE_CATCHUP.md).
+
+Sensitive API routes now require a per-start local Rust token injected by
+the **Node Vite development proxy**, not browser JavaScript. Direct calls
+without the local credential return 401; this is not security isolation
+against untrusted code running as the same OS user. SQLite startup now
+uses a version 1 baseline and makes a verified private pre-upgrade backup
+of unversioned existing Rust databases before atomic schema initialization.
+See [Local Security and Migrations](docs/LOCAL_SECURITY_AND_MIGRATIONS.md).
+The repository remains private; public SaaS and desktop security checks
+are incomplete.

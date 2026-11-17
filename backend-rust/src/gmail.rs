@@ -249,6 +249,23 @@ pub async fn summary(state:&AppState)->Value{
         let db=lock(state);
         db.ok().and_then(|db|db.query_row("SELECT value FROM settings WHERE key='gmail_last_sync'",[],|r|r.get::<_,String>(0)).optional().ok().flatten())
     };
+    let (last_attempt,last_scan_truncated,last_window_days,
+         history_gap,initial_coverage,catchup_days)={
+        let db=lock(state);
+        if let Ok(db)=db{
+            let get=|key:&str|->Option<String>{
+                db.query_row("SELECT value FROM settings WHERE key=?1",
+                  [key],|r|r.get(0)).optional().ok().flatten()
+            };
+            let plan=read_catchup_plan(&db,Utc::now()).ok();
+            (get("gmail_last_attempt"),
+             get("gmail_last_scan_truncated").as_deref()==Some("true"),
+             get("gmail_last_scan_window_days").and_then(|s|s.parse::<u16>().ok()),
+             get("gmail_uncovered_history_gap").as_deref()==Some("true"),
+             get("gmail_initial_coverage_notice"),
+             plan.map(|plan|plan.days))
+        }else{(None,false,None,false,None,None)}
+    };
     let pending={
         let db=lock(state);
         db.ok().and_then(|db|db.query_row("SELECT COUNT(*) FROM gmail_candidates WHERE status='pending'",[],|r|r.get::<_,i64>(0)).ok()).unwrap_or(0)
@@ -272,6 +289,12 @@ pub async fn summary(state:&AppState)->Value{
         "senders_configured":has_senders,
         "interval_minutes":3,
         "last_sync":last_sync,
+        "last_attempt":last_attempt,
+        "last_scan_truncated":last_scan_truncated,
+        "last_scan_window_days":last_window_days,
+        "catchup_next_window_days":catchup_days,
+        "history_gap_uncovered":history_gap,
+        "initial_coverage_notice":initial_coverage,
         "pending":pending,
         "last_recorded_gmail_transaction":last_recorded_date,
         "import_inactive_30_days":import_inactive_30_days,
@@ -411,9 +434,101 @@ async fn gmail_get(service:&GmailService,token:&str,url:&str,query:Vec<(&str,Str
 fn supported_sync_window(days:u16,reprocess:bool)->bool {
     matches!(days,7|30|90) && (!reprocess||matches!(days,7|30))
 }
+const AUTO_MAX_LOOKBACK_DAYS:u16=365;
+const AUTO_INITIAL_LOOKBACK_DAYS:u16=90;
+const AUTO_OVERLAP_DAYS:i64=2;
+#[derive(Clone,Debug)]
+struct CatchupPlan {
+    days:u16,
+    gap_too_old:bool,
+    first_sync:bool,
+}
+fn catchup_plan(last_completed:Option<&str>,now:chrono::DateTime<Utc>)->CatchupPlan {
+    if let Some(raw)=last_completed {
+        if let Ok(time)=chrono::DateTime::parse_from_rfc3339(raw){
+            let elapsed=now.signed_duration_since(time.with_timezone(&Utc))
+                .num_days().max(0);
+            let required=elapsed.saturating_add(AUTO_OVERLAP_DAYS).saturating_add(1);
+            return CatchupPlan{
+                days:required.clamp(7,AUTO_MAX_LOOKBACK_DAYS as i64) as u16,
+                gap_too_old:required>AUTO_MAX_LOOKBACK_DAYS as i64,
+                first_sync:false,
+            }
+        }
+    }
+    CatchupPlan{days:AUTO_INITIAL_LOOKBACK_DAYS,
+        gap_too_old:false,first_sync:true}
+}
+fn read_catchup_plan(db:&rusqlite::Connection,now:chrono::DateTime<Utc>)
+    ->ApiResult<CatchupPlan>{
+    let last:Option<String>=db.query_row(
+        "SELECT value FROM settings WHERE key='gmail_last_sync'",[],
+        |r|r.get(0)).optional()?;
+    let version:Option<String>=db.query_row(
+        "SELECT value FROM settings WHERE key='gmail_catchup_checkpoint_version'",[],
+        |r|r.get(0)).optional()?;
+    if version.as_deref()!=Some("2"){
+        // Older app versions advanced gmail_last_sync even after truncated
+        // listings. Re-scan at least 90 days on first upgraded startup,
+        // regardless of a recent, potentially unreliable old checkpoint.
+        if let Some(raw)=last.as_deref(){
+            let plan=catchup_plan(Some(raw),now);
+            if plan.days>90{return Ok(plan)}
+        }
+        return Ok(catchup_plan(None,now))
+    }
+    Ok(catchup_plan(last.as_deref(),now))
+}
+fn mark_scan_outcome(db:&rusqlite::Connection,now:chrono::DateTime<Utc>,
+    result:&SyncSummary,plan:&CatchupPlan)->rusqlite::Result<()>{
+    let tx=db.unchecked_transaction()?;
+    let at=now.to_rfc3339();
+    tx.execute("INSERT INTO settings(key,value) VALUES('gmail_last_attempt',?1)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value",[&at])?;
+    tx.execute("INSERT INTO settings(key,value) VALUES('gmail_last_scan_truncated',?1)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [if result.truncated{"true"}else{"false"}])?;
+    tx.execute("INSERT INTO settings(key,value) VALUES('gmail_last_scan_window_days',?1)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [plan.days.to_string()])?;
+    if plan.first_sync {
+        tx.execute("INSERT INTO settings(key,value) VALUES('gmail_initial_coverage_notice','Initial scan checks 90 days; older emails are not automatically included')
+            ON CONFLICT(key) DO NOTHING",[])?;
+    }
+    if plan.gap_too_old {
+        tx.execute("INSERT INTO settings(key,value) VALUES('gmail_uncovered_history_gap','true')
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value",[])?;
+    }
+    if !result.truncated {
+        tx.execute("INSERT INTO settings(key,value) VALUES('gmail_last_sync',?1)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value",[&at])?;
+        tx.execute("INSERT INTO settings(key,value) VALUES('gmail_catchup_checkpoint_version','2')
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value",[])?;
+    }
+    tx.commit()
+}
+async fn sync_catchup(state:&AppState)->ApiResult<SyncSummary>{
+    ensure_personal_database(state)?;
+    let plan={
+        let db=lock(state)?;
+        let plan=read_catchup_plan(&db,Utc::now())?;
+        db.execute("INSERT INTO settings(key,value) VALUES('gmail_last_attempt',?1)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [Utc::now().to_rfc3339()])?;
+        plan
+    };
+    let outcome=sync_inner(state,plan.days,false).await?;
+    {
+        let db=lock(state)?;
+        mark_scan_outcome(&db,Utc::now(),&outcome,&plan)?;
+    }
+    Ok(outcome)
+}
+
 pub async fn sync_inner(state:&AppState, days:u16, reprocess:bool)->ApiResult<SyncSummary>{
-    if !supported_sync_window(days,reprocess){
-        return Err(invalid("Use a 7/30/90-day scan, or reprocess only the last 7 or 30 days"))
+    if !(7..=AUTO_MAX_LOOKBACK_DAYS).contains(&days) ||
+         (reprocess && !matches!(days,7|30)){
+        return Err(invalid("Automated scan must cover 7–365 days; reprocess is restricted to 7/30 days"))
     }
     ensure_personal_database(state)?;
     if state.gmail.senders.is_empty(){return Err(invalid("Configure PENNYGLIDE_GMAIL_SENDERS before syncing"))}
@@ -490,10 +605,19 @@ pub async fn sync_inner(state:&AppState, days:u16, reprocess:bool)->ApiResult<Sy
         if cursor.is_none(){break}
         if page==MAX_PAGES-1 {result.truncated=true}
     }
+    // Completed manual scans advance the watermark only if all pages were
+    // fetched; a truncated scan is never recorded as full coverage.
     {
         let db=lock(state)?;
-        db.execute("INSERT INTO settings(key,value) VALUES('gmail_last_sync',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        db.execute("INSERT INTO settings(key,value) VALUES('gmail_last_attempt',?1)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             [Utc::now().to_rfc3339()])?;
+        db.execute("INSERT INTO settings(key,value) VALUES('gmail_last_scan_truncated',?1)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [if result.truncated{"true"}else{"false"}])?;
+        // Only the automatic catch-up path may advance the comprehensive
+        // Gmail checkpoint; an arbitrary 7-day manual scan is not coverage
+        // evidence for a longer downtime window.
     }
     *state.gmail.last_error.lock().await=None;
     Ok(result)
@@ -501,7 +625,12 @@ pub async fn sync_inner(state:&AppState, days:u16, reprocess:bool)->ApiResult<Sy
 #[derive(Deserialize,Default)]
 pub struct SyncOptions {days:Option<u16>,reprocess:Option<bool>}
 pub async fn sync(State(state):State<AppState>,Query(options):Query<SyncOptions>)->ApiResult<Json<SyncSummary>>{
-    let result=sync_inner(&state,options.days.unwrap_or(90),options.reprocess.unwrap_or(false)).await;
+    let days=options.days.unwrap_or(90);
+    let reprocess=options.reprocess.unwrap_or(false);
+    if !supported_sync_window(days,reprocess){
+        return Err(invalid("Manual Gmail scan supports 7/30/90 days; reprocess only 7/30 days"))
+    }
+    let result=sync_inner(&state,days,reprocess).await;
     if let Err(e)=&result{*state.gmail.last_error.lock().await=Some(e.1.clone());}
     result.map(Json)
 }
@@ -602,14 +731,19 @@ pub async fn reject(State(state):State<AppState>,Path(id):Path<i64>)->ApiResult<
 }
 pub fn spawn_poll(state:AppState){
     tokio::spawn(async move{
+        // Startup catch-up: the user's laptop need not be running overnight.
+        // Wait briefly for the local API to bind, then resume from the last
+        // fully completed scan. No Gmail permissions means no network request.
+        tokio::time::sleep(Duration::from_secs(3)).await;
         let mut ticker=tokio::time::interval(Duration::from_secs(180));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        ticker.tick().await; // Do not sync at startup before user has configured credentials.
         loop{
             ticker.tick().await;
-            if ensure_personal_database(&state).is_err()||state.gmail.client.is_none()||state.gmail.senders.is_empty(){continue}
+            if ensure_personal_database(&state).is_err() ||
+                state.gmail.client.is_none() || state.gmail.senders.is_empty(){continue}
             if load_refresh().await.is_none(){continue}
-            if let Err(error)=sync_inner(&state,90,false).await{
+            if let Err(error)=sync_catchup(&state).await{
+                // Errors never move the successful-sync watermark.
                 *state.gmail.last_error.lock().await=Some(error.1);
             }
         }
@@ -736,6 +870,79 @@ mod tests{
     fn category_learning_never_changes_original_expense_kind(){
         let candidate=serde_json::json!({"kind":"expense","merchant":"TOKO ANONIM","category":"Income"});
         assert_eq!(candidate["kind"],"expense"); // category labels never change money direction
+    }
+    #[test]
+    fn upgrade_from_old_truncated_checkpoint_rescans_ninety_days(){
+        let db=rusqlite::Connection::open_in_memory().unwrap();
+        crate::initialize(&db).unwrap();
+        db.execute("INSERT INTO settings(key,value)
+           VALUES('gmail_last_sync','2026-11-16T00:00:00Z')",[]).unwrap();
+        let now=Utc.with_ymd_and_hms(2026,11,17,7,0,0).single().unwrap();
+        let previous=read_catchup_plan(&db,now).unwrap();
+        assert_eq!(previous.days,90);
+        assert!(previous.first_sync);
+        db.execute("INSERT INTO settings(key,value) VALUES('gmail_catchup_checkpoint_version','2')",[]).unwrap();
+        let updated=read_catchup_plan(&db,now).unwrap();
+        assert_eq!(updated.days,7);
+        assert!(!updated.first_sync);
+    }
+    #[test]
+    fn restart_catchup_plan_uses_checkpoint_with_overlap_and_cap(){
+        let now=Utc.with_ymd_and_hms(2026,11,17,7,0,0).single().unwrap();
+        let recent=catchup_plan(Some("2026-11-16T05:00:00Z"),now);
+        assert_eq!(recent.days,7);
+        assert!(!recent.first_sync && !recent.gap_too_old);
+        let old=catchup_plan(Some("2026-09-01T05:00:00Z"),now);
+        assert!(old.days>=79 && old.days<=81);
+        assert!(!old.gap_too_old);
+        let cap=catchup_plan(Some("2024-01-01T00:00:00Z"),now);
+        assert_eq!(cap.days,365);
+        assert!(cap.gap_too_old);
+        let initial=catchup_plan(None,now);
+        assert_eq!(initial.days,90);
+        assert!(initial.first_sync);
+    }
+    #[test]
+    fn truncated_scan_does_not_claim_complete_checkpoint(){
+        let db=rusqlite::Connection::open_in_memory().unwrap();
+        crate::initialize(&db).unwrap();
+        let t1=Utc.with_ymd_and_hms(2026,11,10,12,0,0).single().unwrap();
+        let t2=Utc.with_ymd_and_hms(2026,11,17,12,0,0).single().unwrap();
+        let plan=CatchupPlan{days:9,gap_too_old:false,first_sync:false};
+        let mut summary=SyncSummary{scanned:0,reprocessed:0,pending_added:0,skipped:0,
+            duplicates:0,income_candidates_added:0,expense_candidates_added:0,
+            truncated:false,diagnostics:BTreeMap::new()};
+        mark_scan_outcome(&db,t1,&summary,&plan).unwrap();
+        let last:String=db.query_row("SELECT value FROM settings WHERE key='gmail_last_sync'",
+            [],|r|r.get(0)).unwrap();
+        assert_eq!(last,t1.to_rfc3339());
+        summary.truncated=true;
+        mark_scan_outcome(&db,t2,&summary,&plan).unwrap();
+        let unchanged:String=db.query_row("SELECT value FROM settings WHERE key='gmail_last_sync'",
+            [],|r|r.get(0)).unwrap();
+        assert_eq!(unchanged,last);
+        let truncated:String=db.query_row("SELECT value FROM settings WHERE key='gmail_last_scan_truncated'",
+            [],|r|r.get(0)).unwrap();
+        assert_eq!(truncated,"true");
+        summary.truncated=false;
+        mark_scan_outcome(&db,t2,&summary,&plan).unwrap();
+        let advanced:String=db.query_row("SELECT value FROM settings WHERE key='gmail_last_sync'",
+            [],|r|r.get(0)).unwrap();
+        assert_eq!(advanced,t2.to_rfc3339());
+    }
+    #[test]
+    fn very_old_downtime_is_persistently_flagged_in_status(){
+        let db=rusqlite::Connection::open_in_memory().unwrap();
+        crate::initialize(&db).unwrap();
+        let now=Utc.with_ymd_and_hms(2026,11,17,7,0,0).single().unwrap();
+        let plan=CatchupPlan{days:365,gap_too_old:true,first_sync:false};
+        let summary=SyncSummary{scanned:0,reprocessed:0,pending_added:0,skipped:0,
+            duplicates:0,income_candidates_added:0,expense_candidates_added:0,
+            truncated:false,diagnostics:BTreeMap::new()};
+        mark_scan_outcome(&db,now,&summary,&plan).unwrap();
+        let flag:String=db.query_row("SELECT value FROM settings WHERE key='gmail_uncovered_history_gap'",
+            [],|r|r.get(0)).unwrap();
+        assert_eq!(flag,"true");
     }
     #[test]
     fn thirty_day_sync_retries_are_explicit_and_bounded(){

@@ -2,6 +2,8 @@
 //! Runs on loopback; Gmail integration is opt-in and requires user OAuth consent.
 mod gmail;
 mod backup_core;
+mod schema_version;
+mod local_auth;
 mod investments;
 mod investment_ledger;
 mod investment_market;
@@ -28,8 +30,8 @@ use std::{
 };
 use tower_http::cors::CorsLayer;
 
-#[derive(Clone,Copy)]
-struct LocalGuardConfig { api_port:u16 }
+#[derive(Clone)]
+struct LocalGuardConfig { api_port:u16, token:String }
 
 fn permitted_local_host(host:&str,api_port:u16)->bool{
     let host=host.to_ascii_lowercase();
@@ -74,6 +76,16 @@ async fn guard_local_browser(
         return (StatusCode::FORBIDDEN,Json(json!({
             "detail":"Pennyglide API is restricted to its local application origin"
         }))).into_response()
+    }
+    let path=request.uri().path();
+    if !local_auth::exempt_path(path,request.method()){
+        let supplied=request.headers().get(local_auth::TOKEN_HEADER)
+            .and_then(|v|v.to_str().ok());
+        if !local_auth::token_matches(&config.token,supplied){
+            return (StatusCode::UNAUTHORIZED,Json(json!({
+                "detail":"Local API authorization is missing. Use the Pennyglide frontend proxy."
+            }))).into_response()
+        }
     }
     let mut response=next.run(request).await;
     response.headers_mut().insert(header::CACHE_CONTROL,
@@ -553,7 +565,7 @@ fn initialize(db:&Connection) -> rusqlite::Result<()> {
     if initialized.is_some() {return Ok(())}
     // Personal databases are not seeded with fake balances, transactions, or savings goals.
     if std::env::var("PENNYGLIDE_DATA_MODE").unwrap_or_default().eq_ignore_ascii_case("personal") {
-        db.execute_batch("BEGIN IMMEDIATE")?;
+        db.execute_batch("SAVEPOINT pennyglide_seed")?;
         let setup=(||->rusqlite::Result<()> {
             for (key,value) in [("initialized","true"),("account_balance","0"),("data_mode","personal")] {
                 db.execute("INSERT INTO settings(key,value) VALUES(?1,?2)",params![key,value])?;
@@ -561,11 +573,11 @@ fn initialize(db:&Connection) -> rusqlite::Result<()> {
             Ok(())
         })();
         return match setup {
-            Ok(())=>db.execute_batch("COMMIT"),
-            Err(err)=>{let _=db.execute_batch("ROLLBACK");Err(err)},
+            Ok(())=>db.execute_batch("RELEASE pennyglide_seed"),
+            Err(err)=>{let _=db.execute_batch("ROLLBACK TO pennyglide_seed; RELEASE pennyglide_seed");Err(err)},
         };
     }
-    db.execute_batch("BEGIN IMMEDIATE")?;
+    db.execute_batch("SAVEPOINT pennyglide_seed")?;
     let setup=(||->rusqlite::Result<()>{
         for (k,v) in [("initialized","true"),("account_balance","7850000"),
                       ("balance_check_date","2026-11-16"),("data_mode","demo")] {
@@ -598,7 +610,7 @@ fn initialize(db:&Connection) -> rusqlite::Result<()> {
         }
         Ok(())
     })();
-    match setup {Ok(())=>db.execute_batch("COMMIT"),Err(e)=>{let _=db.execute_batch("ROLLBACK");Err(e)}}
+    match setup {Ok(())=>db.execute_batch("RELEASE pennyglide_seed"),Err(e)=>{let _=db.execute_batch("ROLLBACK TO pennyglide_seed; RELEASE pennyglide_seed");Err(e)}}
 }
 #[tokio::main]
 async fn main() -> Result<(),Box<dyn std::error::Error>> {
@@ -608,14 +620,19 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
     let path=std::env::var("PENNYGLIDE_DB_PATH")
         .map(PathBuf::from).unwrap_or_else(|_|PathBuf::from("data/pennyglide.sqlite3"));
     if let Some(parent)=path.parent(){std::fs::create_dir_all(parent)?;}
-    let connection=Connection::open(path)?;
-    initialize(&connection)?;
+    let connection=Connection::open(&path)?;
+    schema_version::initialize_versioned(&connection,&path)?;
     let state=AppState{conn:Arc::new(Mutex::new(connection)),gmail:gmail::GmailService::new()?};
-    gmail::spawn_poll(state.clone());
-    investment_market::spawn_eod_poll(state.clone());
     let port=std::env::var("PENNYGLIDE_API_PORT").ok()
         .and_then(|value|value.parse::<u16>().ok())
         .filter(|value|*value>=1024).unwrap_or(9998);
+    // Bind before rotating token: a second Pennyglide process must never
+    // overwrite the credential used by an existing listener.
+    let addr=SocketAddr::from(([127,0,0,1],port));
+    let listener=tokio::net::TcpListener::bind(addr).await?;
+    let server_token=local_auth::rotate_token()?;
+    gmail::spawn_poll(state.clone());
+    investment_market::spawn_eod_poll(state.clone());
     let cors=CorsLayer::new()
         .allow_origin(["http://127.0.0.1:9999".parse::<axum::http::HeaderValue>()?, "http://localhost:9999".parse::<axum::http::HeaderValue>()?])
         .allow_methods([Method::GET,Method::POST,Method::PATCH])
@@ -657,12 +674,9 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
         .route("/api/gmail/candidates/{id}/reject",post(gmail::reject))
         .layer(cors)
         .layer(middleware::from_fn_with_state(
-            LocalGuardConfig{api_port:port},guard_local_browser))
+            LocalGuardConfig{api_port:port,token:server_token},guard_local_browser))
         .with_state(state);
-    // Loopback-only; the fixed Vite dev proxy uses port 9999.
-    let addr=SocketAddr::from(([127,0,0,1],port));
-    let listener=tokio::net::TcpListener::bind(addr).await?;
-    println!("Pennyglide Rust API at http://{addr} (local-first; Gmail opt-in)");
+    println!("Pennyglide Rust API at http://{addr} (local-first; Gmail opt-in; local API handshake enabled)");
     axum::serve(listener,router).await?;
     Ok(())
 }

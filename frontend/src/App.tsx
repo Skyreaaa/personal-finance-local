@@ -756,8 +756,22 @@ export default function App() {
         <DetailRow label="Mailbox access" value="Read-only Gmail (requires your consent)" />
         <DetailRow label="Bank account access" value="None — bank balance remains manually verified" />
         <DetailRow label="Sender filter" value={gmailStatus?.senders_configured ? 'Configured locally' : 'Not configured — sync blocked'} />
-        <DetailRow label="Last email scan" value={gmailStatus?.last_sync ? new Date(gmailStatus.last_sync).toLocaleString() : 'Never'} />
+        <DetailRow label="Last fully completed scan" value={gmailStatus?.last_sync ? new Date(gmailStatus.last_sync).toLocaleString() : 'Never'} />
+        <DetailRow label="Last scan attempt" value={gmailStatus?.last_attempt ? new Date(gmailStatus.last_attempt).toLocaleString() : 'None'} />
+        <DetailRow label="Upcoming automatic scan window" value={gmailStatus?.catchup_next_window_days ?
+          String(gmailStatus.catchup_next_window_days)+' days with overlap' : 'Waiting for local data'} />
         <DetailRow label="Pending review" value={String(gmailStatus?.pending ?? 0)} />
+        {gmailStatus?.last_scan_truncated && <p className="gmail-error" role="status">
+          Gmail scan was incomplete: there were more messages than the current pagination budget.
+          The last completed checkpoint was not advanced. Review import status and retry.
+        </p>}
+        {gmailStatus?.history_gap_uncovered && <p className="gmail-error" role="status">
+          An offline period exceeded the 365-day automated history limit. Older messages may be missing;
+          do not treat this ledger as a complete bank statement.
+        </p>}
+        {gmailStatus?.initial_coverage_notice && <p className="gmail-help">
+          Initial Gmail scan covers the last 90 days by default. Earlier email history is not guaranteed.
+        </p>}
         <DetailRow label="Last recorded Gmail transaction" value={gmailStatus?.last_recorded_gmail_transaction ?? 'None recorded'} />
         {gmailStatus?.import_inactive_30_days && <p className="gmail-help">
           No confirmed Gmail transaction dated within the last 30 days. This is an activity warning, not a token expiration or proof of no bank transactions.

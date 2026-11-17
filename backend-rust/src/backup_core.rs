@@ -92,21 +92,26 @@ fn copy_consistent(source:&Connection,destination:&Path)->Result<()>{
     target.close().map_err(|(_,error)|BackupError(format!("Could not close snapshot: {error}")))?;
     Ok(())
 }
-pub fn verify_backup(path:&Path)->Result<BackupSummary>{
+pub fn verify_sqlite_integrity(path:&Path)->Result<()>{
     if !path.is_file(){return Err(BackupError("Backup file does not exist".into()))}
     let db=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let integrity:String=db.query_row("PRAGMA integrity_check",[],|r|r.get(0))?;
     if integrity!="ok"{return Err(BackupError("SQLite integrity check failed".into()))}
+    let mut statement=db.prepare("PRAGMA foreign_key_check")?;
+    if statement.query([])?.next()?.is_some(){
+        return Err(BackupError("Snapshot contains invalid foreign keys".into()))
+    }
+    Ok(())
+}
+pub fn verify_backup(path:&Path)->Result<BackupSummary>{
+    verify_sqlite_integrity(path)?;
+    let db=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tables:i64=db.query_row(
       "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
        AND name IN ('settings','transactions','goals','investment_participants','investment_trades')",
       [],|r|r.get(0))?;
     if tables!=5{
         return Err(BackupError("Not a supported Pennyglide database snapshot".into()))
-    }
-    let mut stmt=db.prepare("PRAGMA foreign_key_check")?;
-    if stmt.query([])?.next()?.is_some(){
-        return Err(BackupError("Snapshot contains invalid foreign keys".into()))
     }
     let mode:String=db.query_row("SELECT value FROM settings WHERE key='data_mode'",
        [],|r|r.get(0))?;
@@ -130,8 +135,15 @@ pub fn verify_backup(path:&Path)->Result<BackupSummary>{
         recorded_trade_count:count("investment_trades")?
     })
 }
+/// Used only for pre-migration recovery of older Rust database layouts.
+pub fn snapshot_legacy_bytes(source:&Connection)->Result<Vec<u8>>{
+    snapshot_bytes_inner(source,false)
+}
 /// Consistent online snapshot; the temporary private file is ALWAYS removed.
 pub fn snapshot_bytes(source:&Connection)->Result<Vec<u8>>{
+    snapshot_bytes_inner(source,true)
+}
+fn snapshot_bytes_inner(source:&Connection,require_current_schema:bool)->Result<Vec<u8>>{
     let location:String=source.query_row(
         "SELECT file FROM pragma_database_list WHERE name='main'",
         [],|r|r.get(0)).unwrap_or_default();
@@ -142,7 +154,8 @@ pub fn snapshot_bytes(source:&Connection)->Result<Vec<u8>>{
     let path=create_private_file(&parent,"pennyglide-export")?;
     let _cleanup=RemoveOnDrop(Some(path.clone()));
     copy_consistent(source,&path)?;
-    verify_backup(&path)?;
+    if require_current_schema{verify_backup(&path)?;}
+    else{verify_sqlite_integrity(&path)?;}
     let data=fs::read(&path)?;
     // Guard against accidentally loading a huge SQLite file into RAM.
     if data.len()>200*1024*1024{
