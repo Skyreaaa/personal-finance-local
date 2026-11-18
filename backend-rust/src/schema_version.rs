@@ -9,7 +9,7 @@ use std::{
     io::Write,
     path::{Path,PathBuf}
 };
-pub const LATEST_VERSION:i64=4;
+pub const LATEST_VERSION:i64=5;
 
 fn initialized_legacy_schema(db:&Connection)->rusqlite::Result<bool>{
     let exists=db.query_row(
@@ -126,6 +126,15 @@ pub fn initialize_versioned(db:&Connection,path:&Path)->Result<(),Box<dyn Error>
                 "INSERT OR IGNORE INTO schema_migrations(version,applied_at,description)
                  VALUES(4,?1,'Pooled ownership, independent brokerage cash, dividends and reinvestments')",
                 [Utc::now().to_rfc3339()])?;
+            db.pragma_update(None,"user_version",4)?;
+        }
+        if version<5{
+            // The inclusion table is created additively by investment_pool::initialize
+            // after a verified backup of the pre-upgrade SQLite database.
+            db.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version,applied_at,description)
+                 VALUES(5,?1,'Historical reinvestment included in pooled opening stock snapshot')",
+                [Utc::now().to_rfc3339()])?;
             db.pragma_update(None,"user_version",LATEST_VERSION)?;
         }
         Ok(())
@@ -207,6 +216,59 @@ mod tests{
     }
 
 
+
+    #[test]
+    fn v4_to_v5_preserves_historical_trades_and_creates_inclusion_mapping(){
+        let folder=std::env::temp_dir()
+            .join(format!("pg-historical-included-v5-{:016x}",random::<u64>()));
+        fs::create_dir_all(&folder).unwrap();
+        let path=folder.join("v4-before-upgrade.sqlite3");
+        let db=Connection::open(&path).unwrap();
+        crate::initialize(&db).unwrap();
+        db.execute(
+            "INSERT INTO investment_assets(ticker,exchange,shares_per_lot)
+             VALUES('BMRI','IDX',100)",[]).unwrap();
+        db.execute(
+            "INSERT INTO investment_opening_positions(
+              request_id,ticker,as_of,shares,average_buy_cents,cost_basis,note,recorded_at)
+             VALUES('position-v4','BMRI','2026-11-18',6700,469403,31450001,'','2026-11-18')",
+            []).unwrap();
+        db.execute(
+            "INSERT INTO investment_pool_reinvestments(
+             request_id,ticker,traded_on,lots,price_per_share,fee,cost,note,recorded_at)
+             VALUES('existing-reinvest-v4','BMRI','2026-11-18',2,3900,2000,782000,'','2026-11-18')",
+            []).unwrap();
+        db.execute_batch(
+            "DROP TABLE investment_pool_opening_inclusions;
+             PRAGMA user_version=4;").unwrap();
+        initialize_versioned(&db,&path).unwrap();
+        let version:i64=db.query_row("PRAGMA user_version",[],|r|r.get(0)).unwrap();
+        assert_eq!(version,LATEST_VERSION);
+        let old_trade:i64=db.query_row(
+            "SELECT cost FROM investment_pool_reinvestments
+             WHERE request_id='existing-reinvest-v4'",
+            [],|r|r.get(0)).unwrap();
+        assert_eq!(old_trade,782_000);
+        let table_exists:i64=db.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+             AND name='investment_pool_opening_inclusions'",[],|r|r.get(0)).unwrap();
+        assert_eq!(table_exists,1);
+        let mapped:i64=db.query_row(
+            "SELECT COUNT(*) FROM investment_pool_opening_inclusions",
+            [],|r|r.get(0)).unwrap();
+        assert_eq!(mapped,0); // no retroactive guess about historic purchase
+        let backups=fs::read_dir(folder.join("backups")).unwrap()
+            .filter_map(Result::ok).collect::<Vec<_>>();
+        assert_eq!(backups.len(),1);
+        let old=Connection::open(backups[0].path()).unwrap();
+        let old_version:i64=old.query_row("PRAGMA user_version",[],|r|r.get(0)).unwrap();
+        assert_eq!(old_version,4);
+        let missing:i64=old.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name='investment_pool_opening_inclusions'",
+            [],|r|r.get(0)).unwrap();
+        assert_eq!(missing,0);
+        drop(old);drop(db);fs::remove_dir_all(folder).unwrap();
+    }
     #[test]
     fn v3_to_v4_keeps_contributions_without_minting_brokerage_cash(){
         let folder=std::env::temp_dir().join(format!("pg-pooled-v4-{:016x}",random::<u64>()));
@@ -221,7 +283,8 @@ mod tests{
             request_id,participant_id,direction,amount,event_date,note,recorded_at)
             VALUES('legacy-capital-0001',1,'contribution',4000000,'2026-11-01','','2026-11-01')",[]).unwrap();
         db.execute_batch(
-            "DROP TABLE investment_pool_dividend_rights;
+            "DROP TABLE investment_pool_opening_inclusions;
+             DROP TABLE investment_pool_dividend_rights;
              DROP TABLE investment_pool_dividends;
              DROP TABLE investment_pool_reinvestments;
              DROP TABLE investment_pool_cash_baseline;
@@ -258,6 +321,7 @@ mod tests{
             "DROP TABLE investment_opening_audit;
              DROP TABLE investment_opening_cash;
              DROP TABLE investment_opening_allocations;
+             DROP TABLE investment_pool_opening_inclusions;
              DROP TABLE investment_opening_positions;
              PRAGMA user_version=2;
              UPDATE settings SET value='personal' WHERE key='data_mode';").unwrap();

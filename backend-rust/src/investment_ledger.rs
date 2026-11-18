@@ -909,6 +909,11 @@ fn reverse_opening_position(db:&mut Connection,id:i64,reason:&str)->ApiResult<()
          LIMIT 1",[&ticker],|r|r.get(0)).optional()?;
     if dependent.is_some(){return Err(ApiError(StatusCode::CONFLICT,
         "Reverse active trades for this ticker before correcting its opening position.".into()))}
+    let included:Option<i64>=db.query_row(
+        "SELECT reinvestment_id FROM investment_pool_opening_inclusions
+         WHERE opening_id=?1 LIMIT 1",[id],|r|r.get(0)).optional()?;
+    if included.is_some(){return Err(ApiError(StatusCode::CONFLICT,
+        "Opening position has confirmed included historical reinvestments; it cannot be reversed without reconciling that history.".into()))}
     let original=opening_position_rows(db)?.into_iter().find(|p|p.id==id)
         .ok_or_else(||invalid("Opening position not found"))?;
     let snapshot=serde_json::to_string(&original)

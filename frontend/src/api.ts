@@ -28,7 +28,7 @@ export const api = {
   investmentPoolDividend: (payload:{request_id:string;ticker:string;date:string;amount:number;note:string}) =>
     request<{id:number;ok:boolean}>('/investments/pool/dividends',{
       method:'POST',body:JSON.stringify(payload)}),
-  investmentPoolReinvest: (payload:{request_id:string;ticker:string;date:string;lots:number;price:number;fee:number;note:string}) =>
+  investmentPoolReinvest: (payload:{request_id:string;ticker:string;date:string;lots:number;price:number;fee:number;note:string;included_in_opening:boolean}) =>
     request<{id:number;ok:boolean}>('/investments/pool/reinvestments',{
       method:'POST',body:JSON.stringify(payload)}),
   investmentLedger: () => request<InvestmentLedger>('/investments/ledger'),

@@ -47,6 +47,15 @@ pub fn initialize(db:&Connection)->rusqlite::Result<()>{
           note TEXT NOT NULL DEFAULT '',
           recorded_at TEXT NOT NULL
         );
+        -- Confirmed historical stock purchases already included in
+        -- a later opening snapshot. Cash is real, extra shares are not.
+        CREATE TABLE IF NOT EXISTS investment_pool_opening_inclusions(
+          reinvestment_id INTEGER PRIMARY KEY
+            REFERENCES investment_pool_reinvestments(id),
+          opening_id INTEGER NOT NULL
+            REFERENCES investment_opening_positions(id),
+          confirmed_at TEXT NOT NULL
+        );
     "#)
 }
 fn date(raw:&str)->ApiResult<String>{
@@ -137,7 +146,10 @@ fn positions(db:&Connection)->ApiResult<Vec<Position>>{
     let mut rows=BTreeMap::<String,(i64,i64)>::new();
     for(ticker,shares,basis)in seed{rows.insert(ticker,(shares,basis));}
     let mut buys=db.prepare(
-        "SELECT ticker,lots,price_per_share,fee FROM investment_pool_reinvestments ORDER BY id")?;
+        "SELECT r.ticker,r.lots,r.price_per_share,r.fee
+         FROM investment_pool_reinvestments r
+         LEFT JOIN investment_pool_opening_inclusions i ON i.reinvestment_id=r.id
+         WHERE i.reinvestment_id IS NULL ORDER BY r.id")?;
     let items=buys.query_map([],|r|Ok((
         r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?
     )))?;
@@ -287,8 +299,12 @@ fn summary(db:&Connection)->ApiResult<Value>{
         "note":r.get::<_,String>(4)?
     })))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut reinvest_stmt=db.prepare(
-        "SELECT id,ticker,traded_on,lots,price_per_share,fee,cost,note
-         FROM investment_pool_reinvestments ORDER BY id DESC")?;
+        "SELECT r.id,r.ticker,r.traded_on,r.lots,r.price_per_share,
+                r.fee,r.cost,r.note,
+                CASE WHEN i.reinvestment_id IS NOT NULL THEN 1 ELSE 0 END
+         FROM investment_pool_reinvestments r
+         LEFT JOIN investment_pool_opening_inclusions i ON i.reinvestment_id=r.id
+         ORDER BY r.id DESC")?;
     let mut rights_stmt=db.prepare(
         "SELECT p.name,a.amount
          FROM investment_pool_dividend_rights a
@@ -306,7 +322,8 @@ fn summary(db:&Connection)->ApiResult<Value>{
         "id":r.get::<_,i64>(0)?,"ticker":r.get::<_,String>(1)?,
         "date":r.get::<_,String>(2)?,"lots":r.get::<_,i64>(3)?,
         "price":r.get::<_,i64>(4)?,"fee":r.get::<_,i64>(5)?,
-        "cost":r.get::<_,i64>(6)?,"note":r.get::<_,String>(7)?
+        "cost":r.get::<_,i64>(6)?,"note":r.get::<_,String>(7)?,
+        "included_in_opening":r.get::<_,i64>(8)?!=0
     })))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let ownership=investors.iter().map(|p|{
         let contribution=p.amount.max(0);
@@ -429,7 +446,8 @@ pub async fn add_dividend(State(s):State<AppState>,Json(input):Json<DividendInpu
 #[derive(Deserialize)]
 pub struct ReinvestInput{
     request_id:String,ticker:String,date:String,lots:i64,price:i64,
-    #[serde(default)]fee:i64,#[serde(default)]note:String
+    #[serde(default)]fee:i64,#[serde(default)]note:String,
+    #[serde(default)]included_in_opening:bool
 }
 fn reinvest(db:&mut Connection,input:&ReinvestInput)->ApiResult<i64>{
     personal_account(db)?;request_id(&input.request_id)?;
@@ -437,16 +455,20 @@ fn reinvest(db:&mut Connection,input:&ReinvestInput)->ApiResult<i64>{
     let date=date(&input.date)?;let note=note(&input.note)?;
     if input.lots<=0||input.lots>100_000||input.price<=0||input.price>100_000_000
         ||input.fee<0||input.fee>LIMIT{return Err(invalid("Invalid lots, price or fee"))}
-    if let Some((id,old_ticker,old_date,old_lots,old_price,old_fee,old_note))=db.query_row(
-        "SELECT id,ticker,traded_on,lots,price_per_share,fee,note
-         FROM investment_pool_reinvestments WHERE request_id=?1",
+    if let Some((id,old_ticker,old_date,old_lots,old_price,old_fee,old_note,old_included))=db.query_row(
+        "SELECT r.id,r.ticker,r.traded_on,r.lots,r.price_per_share,r.fee,
+                r.note,CASE WHEN i.reinvestment_id IS NULL THEN 0 ELSE 1 END
+         FROM investment_pool_reinvestments r
+         LEFT JOIN investment_pool_opening_inclusions i ON i.reinvestment_id=r.id
+         WHERE r.request_id=?1",
         [&input.request_id],|r|Ok((
             r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
             r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?,
-            r.get::<_,String>(6)?
+            r.get::<_,String>(6)?,r.get::<_,i64>(7)?!=0
         ))).optional()?{
         if old_ticker==ticker&&old_date==date&&old_lots==input.lots&&
-            old_price==input.price&&old_fee==input.fee&&old_note==note{return Ok(id)}
+            old_price==input.price&&old_fee==input.fee&&old_note==note&&
+            old_included==input.included_in_opening{return Ok(id)}
         return Err(ApiError(StatusCode::CONFLICT,
             "Reinvestment request ID was already used for different data".into()))
     }
@@ -456,13 +478,17 @@ fn reinvest(db:&mut Connection,input:&ReinvestInput)->ApiResult<i64>{
     if !positions(db)?.iter().any(|p|p.ticker==ticker){
         return Err(invalid("Reinvest only into a ticker already held in the pooled portfolio"))
     }
-    // A dated opening position already includes prior purchases. Recording an
-    // older reinvestment as additional lots would silently double-count stock.
-    let opening_date:Option<String>=db.query_row(
-        "SELECT MAX(as_of) FROM investment_opening_positions
-         WHERE ticker=?1 AND voided_at IS NULL",[&ticker],|r|r.get(0))?;
-    if opening_date.as_deref().is_some_and(|d|date.as_str()<=d){
-        return Err(invalid("Reinvestment is on/before this ticker's opening stock snapshot; its lots may already be included"))
+    let opening:Option<(i64,String)>=db.query_row(
+        "SELECT id,as_of FROM investment_opening_positions
+         WHERE ticker=?1 AND voided_at IS NULL ORDER BY id DESC LIMIT 1",
+        [&ticker],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let already_in_opening=opening.as_ref()
+        .is_some_and(|(_,opening_date)|date.as_str()<=opening_date.as_str());
+    if already_in_opening&&!input.included_in_opening{
+        return Err(invalid("Historical purchase predates opening stock: confirm it is already included in opening lots and cost basis"))
+    }
+    if !already_in_opening&&input.included_in_opening{
+        return Err(invalid("Only historical reinvestments on/before an active opening stock snapshot can be marked included"))
     }
     let latest_reinvest:Option<String>=db.query_row(
         "SELECT MAX(traded_on) FROM investment_pool_reinvestments",[],|r|r.get(0))?;
@@ -494,7 +520,16 @@ fn reinvest(db:&mut Connection,input:&ReinvestInput)->ApiResult<i64>{
       (request_id,ticker,traded_on,lots,price_per_share,fee,cost,note,recorded_at)
       VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
       params![input.request_id,ticker,date,input.lots,input.price,input.fee,cost,note,Utc::now().to_rfc3339()])?;
-    let id=tx.last_insert_rowid();tx.commit()?;Ok(id)
+    let id=tx.last_insert_rowid();
+    if input.included_in_opening{
+        let opening_id=opening.as_ref().map(|(id,_)|*id)
+            .ok_or_else(||invalid("Opening stock is required for included historical reinvestment"))?;
+        tx.execute(
+            "INSERT INTO investment_pool_opening_inclusions
+             (reinvestment_id,opening_id,confirmed_at) VALUES(?1,?2,?3)",
+            params![id,opening_id,Utc::now().to_rfc3339()])?;
+    }
+    tx.commit()?;Ok(id)
 }
 pub async fn add_reinvestment(State(s):State<AppState>,Json(input):Json<ReinvestInput>)
     ->ApiResult<(StatusCode,Json<Value>)>{
@@ -586,7 +621,7 @@ mod tests{
         let buy=ReinvestInput{
             request_id:"pool-buy-00000001".into(),ticker:"BMRI".into(),
             date:"2026-11-03".into(),lots:1,price:2_000,fee:500,
-            note:String::new(),
+            note:String::new(),included_in_opening:false,
         };
         let buy_id=reinvest(&mut db,&buy).unwrap();
         assert_eq!(reinvest(&mut db,&buy).unwrap(),buy_id);
@@ -612,7 +647,7 @@ mod tests{
         let buy=ReinvestInput{
             request_id:"pool-buy-unfunded".into(),ticker:"BMRI".into(),
             date:"2026-11-02".into(),lots:1,price:2_000,fee:0,
-            note:String::new(),
+            note:String::new(),included_in_opening:false,
         };
         assert!(reinvest(&mut db,&buy).is_err()); // RDN alone is not a dividend.
         let bad=DividendInput{
@@ -678,14 +713,14 @@ mod tests{
         let too_large=ReinvestInput{
             request_id:"too-large-reinvest".into(),ticker:"BMRI".into(),
             date:"2026-11-03".into(),lots:2,price:3900,fee:2000,
-            note:String::new(),
+            note:String::new(),included_in_opening:false,
         };
         assert!(reinvest(&mut db,&too_large).is_err());
         assert_eq!(cash(&db).unwrap().balance,Some(106_000));
         let small=ReinvestInput{
             request_id:"valid-small-reinvest".into(),ticker:"BMRI".into(),
             date:"2026-11-03".into(),lots:1,price:50,fee:0,
-            note:String::new(),
+            note:String::new(),included_in_opening:false,
         };
         reinvest(&mut db,&small).unwrap();
         assert_eq!(cash(&db).unwrap().balance,Some(101_000));
@@ -708,7 +743,7 @@ mod tests{
         let buy=ReinvestInput{
             request_id:"reinvest-7lots-oct2026".into(),ticker:"BMRI".into(),
             date:"2026-10-23".into(),lots:7,price:3_860,fee:4_088,
-            note:String::new(),
+            note:String::new(),included_in_opening:false,
         };
         let id=reinvest(&mut db,&buy).unwrap();
         assert_eq!(reinvest(&mut db,&buy).unwrap(),id);
@@ -758,7 +793,7 @@ mod tests{
         let request=ReinvestInput{
             request_id:"too-early-for-later-div".into(),ticker:"BMRI".into(),
             date:"2026-10-23".into(),lots:7,price:3_860,fee:4_088,
-            note:String::new(),
+            note:String::new(),included_in_opening:false,
         };
         assert!(reinvest(&mut db,&request).is_err());
         assert_eq!(summary(&db).unwrap()["positions"][0]["lots"],10);
@@ -767,9 +802,84 @@ mod tests{
         let duplicate=ReinvestInput{
             request_id:"duplicate-old-stock-buy".into(),ticker:"BMRI".into(),
             date:"2025-12-28".into(),lots:1,price:5_000,fee:0,
-            note:String::new(),
+            note:String::new(),included_in_opening:false,
         };
         assert!(reinvest(&mut db,&duplicate).is_err());
+    }
+
+    #[test]
+    fn historical_reinvestment_included_in_67_lot_opening_debits_cash_only(){
+        let mut db=fixture();
+        db.execute(
+            "UPDATE investment_opening_positions SET
+             as_of='2026-11-18',shares=6700,
+             average_buy_cents=469403,cost_basis=31450001
+             WHERE ticker='BMRI' AND voided_at IS NULL",[]).unwrap();
+        let dividend=DividendInput{
+            request_id:"historical-dividend-before-opening".into(),
+            ticker:"BMRI".into(),date:"2026-01-14".into(),
+            amount:2_897_741,note:String::new(),
+        };
+        record_dividend(&mut db,&dividend).unwrap();
+        let mut included=ReinvestInput{
+            request_id:"historical-7-lot-in-67".into(),
+            ticker:"BMRI".into(),date:"2026-10-23".into(),
+            lots:7,price:3860,fee:4088,
+            note:"Confirmed included in opening shares".into(),
+            included_in_opening:false,
+        };
+        // The same purchase cannot be posted as new shares before the snapshot.
+        assert!(reinvest(&mut db,&included).is_err());
+        assert_eq!(positions(&db).unwrap()[0].lots,67);
+        included.included_in_opening=true;
+        let id=reinvest(&mut db,&included).unwrap();
+        assert_eq!(id,reinvest(&mut db,&included).unwrap());
+        let state=summary(&db).unwrap();
+        assert_eq!(state["positions"][0]["lots"],67);
+        let avg=state["positions"][0]["average_buy"].as_f64().unwrap();
+        assert!((avg-(31_450_001f64/6_700f64)).abs()<0.00001);
+        assert_eq!(state["total_cost_basis"],31_450_001);
+        assert_eq!(state["cash"]["balance"],191_653);
+        assert_eq!(state["cash"]["status"],"dividend_ledger_only");
+        assert_eq!(state["dividend_cash_available"],191_653);
+        assert_eq!(state["reinvestments"][0]["included_in_opening"],true);
+        let link:i64=db.query_row(
+            "SELECT opening_id FROM investment_pool_opening_inclusions
+             WHERE reinvestment_id=?1",[id],|r|r.get(0)).unwrap();
+        assert!(link>0);
+        let mut conflicting=ReinvestInput{
+            included_in_opening:false,..included
+        };
+        assert!(reinvest(&mut db,&conflicting).is_err()); // request_id reuse
+        conflicting.request_id="false-older-reinvestment".into();
+        assert!(reinvest(&mut db,&conflicting).is_err());
+        // Later RDN snapshot already reflects the historic cash outflow.
+        record_cash(&mut db,&CashInput{
+            amount:191_653,as_of:"2026-11-18".into(),
+            note:"Confirmed cash statement".into(),
+        }).unwrap();
+        assert_eq!(summary(&db).unwrap()["cash"]["balance"],191_653);
+        assert_eq!(positions(&db).unwrap()[0].lots,67);
+    }
+    #[test]
+    fn included_flag_is_not_allowed_on_future_additional_shares(){
+        let mut db=fixture();
+        record_dividend(&mut db,&DividendInput{
+            request_id:"valid-pool-div-2026".into(),
+            ticker:"BMRI".into(),date:"2026-01-14".into(),
+            amount:200_000,note:String::new(),
+        }).unwrap();
+        let buy=ReinvestInput{
+            request_id:"not-a-historical-inclusion".into(),
+            ticker:"BMRI".into(),date:"2026-11-03".into(),
+            lots:1,price:200,fee:0,note:String::new(),
+            included_in_opening:true,
+        };
+        assert!(reinvest(&mut db,&buy).is_err());
+        assert_eq!(positions(&db).unwrap()[0].lots,10);
+        let valid=ReinvestInput{included_in_opening:false,..buy};
+        assert!(reinvest(&mut db,&valid).is_ok());
+        assert_eq!(positions(&db).unwrap()[0].lots,11);
     }
     #[test]
     fn preserves_exact_ownership_weights_and_dividend_pennies(){

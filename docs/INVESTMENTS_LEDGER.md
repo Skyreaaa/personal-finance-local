@@ -31,9 +31,25 @@ Never delete legacy tables to simplify the Investments screen.
   baru. Reinvestasi tidak memerlukan snapshot RDN awal jika kas berasal dari
   dividen tercatat; bila snapshot RDN ada sebelum tanggal transaksi, saldo
   tersebut juga harus cukup. Input pembelian wajib lot utuh, harga/lembar
-  dan fee. Cost basis dan total lot gabungan naik, persentase investor tetap.
-  Reinvestasi pada/sebelum tanggal snapshot **posisi awal saham** ditolak,
-  karena pembeliannya mungkin sudah tercakup dalam total lot awal.
+  dan fee. Untuk pembelian yang terjadi setelah tanggal snapshot posisi
+  awal, cost basis dan total lot gabungan naik, persentase investor tetap.
+  Untuk reinvestasi historis pada/sebelum snapshot, operator harus
+  mengonfirmasi bahwa lot dan biaya pembelian SUDAH TERMASUK dalam posisi
+  awal. Pencatatan historis hanya mengurangi cash/dividen dan menambah
+  riwayat; total lot, average buy, dan cost basis tidak berubah.
+  Jika belum termasuk, operator harus merekonsiliasi snapshot, bukan
+  menggandakan posisi.
+- Contoh terkonfirmasi: BMRI 67 lot pada 18 November 2026 sudah mencakup
+  7 lot reinvestasi tanggal 23 Oktober 2026. 7 x 100 x Rp3.860 ditambah fee
+  Rp4.088 = Rp2.706.088. Dengan included_in_opening=true, biaya
+  dibukukan sebagai penggunaan dividen, tanpa menaikkan 67 lot atau
+  mengubah average buy dan cost basis gabungan.
+- Schema v5 menambahkan investment_pool_opening_inclusions secara
+  non-destruktif untuk menghubungkan pembelian historis dengan snapshot.
+  API menerima included_in_opening (default false) dan memerlukan
+  konfirmasi eksplisit untuk pembelian yang mendahului posisi awal.
+  Pembatalan snapshot dengan transaksi historis terkait ditolak;
+  migrasi v4 ke v5 membuat backup SQLite terverifikasi sebelum perubahan.
 - Contoh rekonsiliasi (jika seluruh dividen telah dibayar sebelum tanggal beli):
   Rp2.897.741 dividen tercatat dikurangi 7 lot BMRI pada Rp3.860/lembar
   ditambah fee Rp4.088 (= Rp2.706.088) menghasilkan kas dividen tercatat

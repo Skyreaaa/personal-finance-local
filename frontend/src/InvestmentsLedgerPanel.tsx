@@ -28,6 +28,7 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
   const [buyTicker,setBuyTicker]=useState('BMRI'),[buyLots,setBuyLots]=useState('');
   const [buyPrice,setBuyPrice]=useState(''),[buyFee,setBuyFee]=useState('0');
   const [buyDate,setBuyDate]=useState(today),[buyKey,setBuyKey]=useState(uid);
+  const [historicalConfirmed,setHistoricalConfirmed]=useState(false);
   const [quoteTicker,setQuoteTicker]=useState('BMRI'),[quotePrice,setQuotePrice]=useState('');
   const [quoteDate,setQuoteDate]=useState(today),[refreshBusy,setRefreshBusy]=useState(false);
   const refresh=useCallback(async()=>{
@@ -68,7 +69,9 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
   const cost=lotCount!=null&&unitPrice!=null&&fee!=null?lotCount*100*unitPrice+fee:null;
   const holdings=pool?.positions??[];
   const hasTicker=(symbol:string)=>holdings.some(h=>h.ticker===symbol);
-  const openingAsOf=holdings.find(h=>h.ticker===buyTicker)?.opening_as_of??null;
+  const holdingForBuy=holdings.find(h=>h.ticker===buyTicker);
+  const openingAsOf=holdingForBuy?.opening_as_of??null;
+  const isHistorical=!!openingAsOf&&buyDate<=openingAsOf;
   const cashAsOf=pool?.cash.as_of??null;
   const historicalDividendTotal=(pool?.dividends??[]).reduce((sum,item)=>sum+item.amount,0);
   const paidByTrade=(pool?.dividends??[]).filter(item=>item.date<=buyDate)
@@ -87,7 +90,7 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
   const latestReinvestDate=(pool?.reinvestments??[])
     .reduce((latest,item)=>item.date>latest?item.date:latest,'');
   const reinvestReady=cost!=null&&cost>0&&Number.isSafeInteger(cost)&&
-    buyDate>=latestReinvestDate&&(!openingAsOf||buyDate>openingAsOf)&&
+    buyDate>=latestReinvestDate&&(!isHistorical||historicalConfirmed)&&
     cost<=eligibleByTrade&&
     cost<=(pool?.dividend_cash_available??0)&&cost<=accountedRdnAtTrade&&
     (!dateAfterBaseline||cost<=(pool?.cash.balance??-1));
@@ -98,8 +101,10 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
       : 'Dividen setelah snapshot RDN akan menambah saldo kas sekuritas dan dibagi sesuai persentase kepemilikan.';
   const reinvestProblem=cost===null||!Number.isSafeInteger(cost)||cost<=0
     ? 'Masukkan jumlah lot, harga per lembar, dan fee yang valid.'
-    : openingAsOf&&buyDate<=openingAsOf
-      ? 'Pembelian pada/sebelum snapshot posisi awal '+openingAsOf+' tidak boleh ditambahkan lagi: lot tersebut mungkin sudah termasuk dalam total saham awal.'
+    : isHistorical&&!historicalConfirmed
+      ? 'Konfirmasi bahwa pembelian ini SUDAH TERMASUK dalam '+holdingForBuy?.lots+
+        ' lot dan average buy gabungan pada posisi awal '+openingAsOf+
+        '. Lot dan cost basis tidak akan ditambahkan lagi.'
       : buyDate<latestReinvestDate
       ? 'Tanggal tidak boleh lebih awal dari reinvestasi terakhir ('+latestReinvestDate+').'
       : cost>eligibleByTrade
@@ -277,19 +282,24 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
         <form className="card investment-ledger-card" onSubmit={e=>{
           e.preventDefault();if(!reinvestReady)return;
           void save(()=>api.investmentPoolReinvest({request_id:buyKey,ticker:buyTicker,
-            date:buyDate,lots:lotCount!,price:unitPrice!,fee:fee!,note:'Reinvestasi dividen gabungan'}),
-            'Reinvestasi menambah total lot dan memperbarui average buy.',()=>{
+            date:buyDate,lots:lotCount!,price:unitPrice!,fee:fee!,
+            included_in_opening:isHistorical&&historicalConfirmed,
+            note:isHistorical?'Reinvestasi historis sudah dalam posisi awal':'Reinvestasi dividen gabungan'}),
+            isHistorical?
+              'Reinvestasi historis dicatat sebagai penggunaan dividen; total lot dan cost basis tetap.':
+              'Reinvestasi baru menambah total lot dan memperbarui average buy.',()=>{
               setBuyKey(uid());setBuyLots('');setBuyPrice('');setBuyFee('0');
+              setHistoricalConfirmed(false);
             });
         }}>
           <div className="kicker">04 · REINVEST</div><h3>Putar dividen menjadi saham</h3>
-          <p>Beli lot utuh untuk aset gabungan. Hak ekonomi investor tetap proporsional tanpa membuat lot individual.</p>
+          <p>Catat pembelian dari dividen untuk portofolio gabungan. Jika pembelian sudah termasuk posisi awal, jangan menambah ulang lot dan average buy.</p>
           <div className="pooled-fields">
             <label>Ticker<select value={buyTicker} onChange={e=>setBuyTicker(e.target.value)}>
               {!holdings.length&&<option value="BMRI">BMRI</option>}
               {holdings.map(h=><option key={h.ticker} value={h.ticker}>{h.ticker}</option>)}
             </select></label>
-            <label>Lot tambahan<input required type="number" min="1" step="1" value={buyLots} onChange={e=>setBuyLots(e.target.value)}/></label>
+            <label>{isHistorical?'Lot pembelian historis':'Lot tambahan'}<input required type="number" min="1" step="1" value={buyLots} onChange={e=>setBuyLots(e.target.value)}/></label>
             <label>Harga per lembar (Rp)<input required type="number" min="1" step="1"
               value={buyPrice} onChange={e=>setBuyPrice(e.target.value)}/></label>
             <label>Fee total (Rp)<input required type="number" min="0" step="1" value={buyFee} onChange={e=>setBuyFee(e.target.value)}/></label>
@@ -298,8 +308,20 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
           <p>Total dividen masuk: <strong>{rupiah(historicalDividendTotal)}</strong>.
             Dana dividen tersedia sampai {buyDate}: <strong>{rupiah(eligibleByTrade)}</strong>.
             Biaya pembelian: <strong>{cost===null?'—':rupiah(cost)}</strong>.</p>
+          {isHistorical&&<label className="pooled-confirm">
+            <input type="checkbox" checked={historicalConfirmed}
+              onChange={e=>setHistoricalConfirmed(e.target.checked)}/>
+            Saya konfirmasi pembelian {buyLots||'—'} lot {buyTicker} pada {buyDate}
+            sudah termasuk dalam {holdingForBuy?.lots??'—'} lot dan average buy
+            posisi awal per {openingAsOf}. Jangan tambah lot atau cost basis lagi.
+          </label>}
+          {isHistorical&&historicalConfirmed&&
+            <p className="investment-form-note" role="status">
+              Transaksi historis hanya mengurangi cash dividen dan dicatat di riwayat.
+              Total lot dan average buy gabungan tetap, karena sudah mencakup pembelian ini.
+            </p>}
           {cashAsOf&&buyDate<=cashAsOf&&
-            <p className="investment-form-note">Reinvestasi historis ini akan menambah lot dan cost basis, tetapi tidak akan mengurangi kembali snapshot saldo RDN {cashAsOf} karena transaksi lama sudah tercakup di sana.</p>}
+            <p className="investment-form-note">Kas pembelian lama sudah tercakup dalam snapshot RDN {cashAsOf}, sehingga tidak dikurangi dua kali.</p>}
           {!cashAsOf&&<p className="investment-form-note">
             Reinvestasi memakai kas dari dividen tercatat; saldo aktual tetap perlu dicocokkan ke broker.</p>}
           {reinvestProblem&&<p className="investment-price-warning" role="status">
@@ -314,8 +336,11 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
           <span>{d.date} · +{rupiah(d.amount)} neto</span>
           <small>{d.allocations.map(a=>a.investor+' '+rupiah(a.amount)).join(' · ')}</small>
         </div>)}
-        {pool.reinvestments.map(b=><p className="pooled-event" key={'r'+b.id}><strong>Reinvestasi {b.ticker}</strong>
-          <span>{b.date} · {b.lots} lot · {rupiah(b.cost)} termasuk fee</span></p>)}
+        {pool.reinvestments.map(b=><p className="pooled-event" key={'r'+b.id}><strong>
+          {b.included_in_opening?'Reinvestasi historis (sudah dalam posisi awal)':'Reinvestasi '+b.ticker}</strong>
+          <span>{b.date} · {b.lots} lot {b.ticker} · {rupiah(b.cost)} termasuk fee
+            {b.included_in_opening?' · Tidak menambah lot/basis lagi':''}</span>
+        </p>)}
         {!pool.dividends.length&&!pool.reinvestments.length&&<p>Belum ada dividen atau reinvestasi baru.</p>}
       </section>
       {pool.legacy_trades_unreconciled>0&&<p className="investment-price-warning" role="status">
