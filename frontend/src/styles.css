@@ -556,3 +556,10 @@
 .sidebar .workspace-modules-trigger:hover{background:#263858}
 .sidebar .workspace-modules-trigger:focus-visible{
   outline:2px solid #cefa70;outline-offset:3px}
+
+/* Purchase planning deliberately separates hypothetical contributions from recorded capacity. */
+.simulator-plan-alert{margin:18px 0 24px;padding:17px 20px;border-radius:14px;border:1px solid color-mix(in srgb,var(--ink) 12%,transparent);border-left:4px solid #af5b32;background:color-mix(in srgb,var(--peach) 75%,var(--surface));color:var(--ink)}
+.simulator-plan-alert strong{font-size:14px;font-weight:800}
+.simulator-plan-alert p{font-size:13px;line-height:1.6;margin-top:8px;max-width:80ch}
+.simulator-plan-summary{padding-top:7px;border-top:1px solid var(--subtle);font-weight:700;color:var(--ink)}
+.simulator-field-error{color:#a53c27!important;font-size:12px!important;font-weight:700;line-height:1.45}
