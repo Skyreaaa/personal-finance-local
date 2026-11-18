@@ -97,32 +97,37 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
         <article className="card"><small>Unrealized profit/loss</small><strong>{display(pool.unrealized_pnl)}</strong><p>Close terakhir − average buy</p></article>
         <article className="card"><small>Cash RDN sesungguhnya</small><strong>{display(pool.cash.balance)}</strong><p>Terpisah dari kontribusi modal</p></article>
       </div>
-      <section className="card investment-ledger-card">
+      <section className="card investment-ledger-card pooled-data-card">
         <h3>Kepemilikan berdasarkan kontribusi</h3>
         <p>Hak ekonomi dan hasil investasi dibagi otomatis sesuai persentase, bukan lot pembelian historis.</p>
-        <div className="investment-table-wrap"><table className="investment-table">
-          <thead><tr><th>Investor</th><th>Modal kontribusi</th><th>Kepemilikan</th>
-            <th>Bagian unrealized P/L</th><th>Dividen (akumulasi)</th><th>Estimasi hak portofolio</th></tr></thead>
+        <div className="investment-table-wrap"><table className="investment-table pooled-responsive-table">
+          <thead><tr><th scope="col">Investor</th><th scope="col">Modal kontribusi</th><th scope="col">Kepemilikan</th>
+            <th scope="col">Bagian unrealized P/L</th><th scope="col">Dividen (akumulasi)</th><th scope="col">Estimasi hak portofolio</th></tr></thead>
           <tbody>{pool.investors.map(person=><tr key={person.id}>
-            <td><strong>{person.name}</strong></td><td>{rupiah(person.contribution)}</td>
-            <td><strong>{contributions>0?percent(person.ownership_percent):'—'}</strong></td>
-            <td>{display(person.unrealized_pnl)}</td><td>{rupiah(person.dividends_received)}</td>
-            <td>{display(person.estimated_equity)}</td>
+            <td data-label="Investor"><strong>{person.name}</strong></td>
+            <td data-label="Modal kontribusi">{rupiah(person.contribution)}</td>
+            <td data-label="Kepemilikan"><strong>{contributions>0?percent(person.ownership_percent):'—'}</strong></td>
+            <td data-label="Bagian unrealized P/L">{display(person.unrealized_pnl)}</td>
+            <td data-label="Dividen akumulasi">{rupiah(person.dividends_received)}</td>
+            <td data-label="Estimasi hak portofolio">{display(person.estimated_equity)}</td>
           </tr>)}</tbody></table></div>
         {contributions===0&&<p className="investment-price-warning">Kontribusi modal belum tercatat; persentase tidak dapat dihitung.</p>}
         <small>Persentase internal berdasarkan modal; tidak menyatakan kepemilikan saham secara hukum di rekening sekuritas.</small>
       </section>
-      <section className="card investment-ledger-card">
+      <section className="card investment-ledger-card pooled-data-card">
         <h3>Aset gabungan</h3>
-        <div className="investment-table-wrap"><table className="investment-table">
-          <thead><tr><th>Ticker</th><th>Total lot</th><th>Average buy</th><th>Cost basis</th>
-            <th>Close terakhir</th><th>Nilai pasar</th><th>Unrealized P/L</th><th>Tanggal / sumber</th></tr></thead>
+        <div className="investment-table-wrap"><table className="investment-table pooled-responsive-table">
+          <thead><tr><th scope="col">Ticker</th><th scope="col">Total lot</th><th scope="col">Average buy</th><th scope="col">Cost basis</th>
+            <th scope="col">Close terakhir</th><th scope="col">Nilai pasar</th><th scope="col">Unrealized P/L</th><th scope="col">Tanggal / sumber</th></tr></thead>
           <tbody>{holdings.map(item=><tr key={item.ticker}>
-            <td><strong>{item.ticker}</strong></td><td>{item.lots}</td>
-            <td>{fractional(item.average_buy)}</td><td>{rupiah(item.cost_basis)}</td>
-            <td>{display(item.close)}</td><td>{display(item.market_value)}</td>
-            <td>{display(item.unrealized_pnl)}</td>
-            <td>{item.close_as_of??'Belum ada'} · {item.price_source??'Tidak tersedia'}</td>
+            <td data-label="Ticker"><strong>{item.ticker}</strong></td>
+            <td data-label="Total lot">{item.lots}</td>
+            <td data-label="Average buy">{fractional(item.average_buy)}</td>
+            <td data-label="Cost basis">{rupiah(item.cost_basis)}</td>
+            <td data-label="Close terakhir">{display(item.close)}</td>
+            <td data-label="Nilai pasar">{display(item.market_value)}</td>
+            <td data-label="Unrealized P/L">{display(item.unrealized_pnl)}</td>
+            <td data-label="Tanggal / sumber">{item.close_as_of??'Belum ada'} · {item.price_source??'Tidak tersedia'}</td>
           </tr>)}</tbody></table></div>
         {!holdings.length&&<p>Belum ada posisi gabungan. Rekam total lot dan average buy di bawah tanpa histori pembelian.</p>}
       </section>

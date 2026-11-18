@@ -610,3 +610,121 @@
 @media(max-width:1080px){.pooled-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:760px){.pooled-forms{grid-template-columns:1fr}.pooled-header{display:block}.pooled-header button{margin-top:10px}}
 @media(max-width:510px){.pooled-stats,.pooled-fields{grid-template-columns:1fr}.pooled>.card,.pooled-forms>.card{padding:18px}.pooled-event{grid-template-columns:1fr}.pooled-event span{display:block;margin-top:5px}}
+
+
+/* Pooled investment card layout fix — spans the brokerage setup grid. */
+.investment-setup > .pooled {
+  grid-column: 1 / -1;
+  width: 100%;
+  min-width: 0;
+}
+.pooled > .pooled-data-card {
+  min-width: 0;
+  container-type: inline-size;
+}
+.pooled .pooled-data-card .investment-table-wrap {
+  min-width: 0;
+}
+.pooled .pooled-data-card .investment-table {
+  min-width: 0;
+  width: 100%;
+  table-layout: fixed;
+  font-variant-numeric: tabular-nums;
+}
+.pooled .pooled-data-card .investment-table th,
+.pooled .pooled-data-card .investment-table td {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.pooled .pooled-fields label,
+.pooled .pooled-fields input,
+.pooled .pooled-fields select {
+  min-width: 0;
+}
+.pooled .pooled-status > span,
+.pooled .investment-form-note {
+  overflow-wrap: anywhere;
+}
+/* Resolve by *card width*, not just the browser width: the sidebar/grid
+   can leave a narrow content area even at desktop breakpoints. */
+@container (max-width: 950px) {
+  .pooled .pooled-data-card .investment-table-wrap {
+    overflow: visible;
+  }
+  .pooled .pooled-responsive-table {
+    display: block;
+    width: 100%;
+    min-width: 0;
+    border-collapse: separate;
+  }
+  /* Keep header semantics available to assistive technology. */
+  .pooled .pooled-responsive-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    white-space: nowrap;
+    clip-path: inset(50%);
+    border: 0;
+  }
+  .pooled .pooled-responsive-table tbody {
+    display: grid;
+    gap: 12px;
+    min-width: 0;
+  }
+  .pooled .pooled-responsive-table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0 16px;
+    min-width: 0;
+    padding: 8px 16px 10px;
+    border: 1px solid var(--subtle);
+    border-radius: 12px;
+    background: var(--soft);
+  }
+  .pooled .pooled-responsive-table td {
+    display: flex;
+    flex-direction: column;
+    justify-content: start;
+    align-items: flex-start;
+    min-width: 0;
+    gap: 5px;
+    padding: 10px 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    border-bottom: 1px solid var(--subtle);
+    text-align: left;
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  .pooled .pooled-responsive-table td::before {
+    content: attr(data-label);
+    color: var(--muted);
+    font-size: 10px;
+    line-height: 1.35;
+    font-weight: 750;
+    letter-spacing: .025em;
+  }
+  .pooled .pooled-responsive-table td:first-child {
+    grid-column: 1 / -1;
+    font-size: 15px;
+    color: var(--ink);
+  }
+  .pooled .pooled-responsive-table td:first-child strong {
+    font-size: 16px;
+  }
+  .pooled .pooled-responsive-table td:last-child {
+    border-bottom: 0;
+  }
+}
+@container (max-width: 410px) {
+  .pooled .pooled-responsive-table tbody tr {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 8px 14px 10px;
+  }
+  .pooled .pooled-responsive-table td:first-child {
+    grid-column: 1;
+  }
+}
