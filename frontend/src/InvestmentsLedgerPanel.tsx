@@ -67,9 +67,32 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
   const lotCount=integer(buyLots,1,100_000),unitPrice=integer(buyPrice,1,100_000_000),fee=integer(buyFee,0);
   const cost=lotCount!=null&&unitPrice!=null&&fee!=null?lotCount*100*unitPrice+fee:null;
   const reinvestReady=cost!=null&&cost>0&&Number.isSafeInteger(cost)&&
-    cost<=(pool?.dividend_cash_available??0)&&cost<=(pool?.cash.balance??-1);
+    cost<=(pool?.dividend_cash_available??0)&&cost<=(pool?.cash.balance??-1)&&
+    !!pool?.cash.as_of&&buyDate>(pool?.cash.as_of??'');
   const holdings=pool?.positions??[];
   const hasTicker=(symbol:string)=>holdings.some(h=>h.ticker===symbol);
+  const cashAsOf=pool?.cash.as_of??null;
+  const historicalDividendTotal=(pool?.dividends??[]).reduce((sum,item)=>sum+item.amount,0);
+  const dividendPostingNote=!cashAsOf
+    ? 'Dividen historis boleh disimpan tanpa saldo RDN. Hak masing-masing investor dicatat, tetapi saldo kas tetap belum diketahui.'
+    : divDate<=cashAsOf
+      ? 'Dividen ini bertanggal sebelum/tepat pada snapshot RDN ('+cashAsOf+'). Hak investor dicatat, tetapi saldo kas RDN tidak ditambah lagi agar tidak terhitung dua kali.'
+      : 'Dividen setelah snapshot RDN akan menambah saldo kas sekuritas dan dibagi sesuai persentase kepemilikan.';
+  const reinvestProblem=!cashSet
+    ? 'Saldo RDN belum diinput. Dividen historis yang dicatat: '+rupiah(historicalDividendTotal)+
+      '. Belum bisa dipastikan sebagai dana siap reinvestasi.'+
+      (cost!=null&&cost>historicalDividendTotal
+        ? ' Selisih terhadap total dividen tercatat: '+rupiah(cost-historicalDividendTotal)+'.'
+        : '')
+    : buyDate<=(cashAsOf??'')
+      ? 'Tanggal reinvestasi harus sesudah snapshot RDN ('+cashAsOf+'). Transaksi lama yang sudah tercakup dalam saldo RDN tidak boleh dipotong dua kali.'
+      : cost===null||!Number.isSafeInteger(cost)||cost<=0
+        ? 'Masukkan jumlah lot, harga per lembar, dan fee yang valid.'
+        : cost>(pool?.dividend_cash_available??0)
+          ? 'Dividen yang tercatat dan tersedia setelah snapshot RDN belum cukup. Kekurangan: '+rupiah(cost-(pool?.dividend_cash_available??0))+'.'
+          : cost>(pool?.cash.balance??-1)
+            ? 'Saldo RDN belum cukup. Kekurangan: '+rupiah(cost-(pool?.cash.balance??0))+'.'
+            : null;
   useEffect(()=>{
     if(pool?.positions.length){
       const symbols=pool.positions.map(h=>h.ticker);
@@ -211,7 +234,7 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
           }),'Dividen neto dibagi sesuai persentase.',()=>{setDivKey(uid());setDivValue('');});
         }}>
           <div className="kicker">03 · DIVIDEN</div><h3>Dividen diterima</h3>
-          <p>Input total dividen neto yang sudah masuk RDN. Hak investor dibagi otomatis sesuai kontribusi.</p>
+          <p>Input total dividen neto. Riwayat dividen boleh disimpan meskipun saldo kas RDN saat ini belum diketahui.</p>
           <div className="pooled-fields">
             <label>Ticker<select value={divTicker} onChange={e=>setDivTicker(e.target.value)}>
               {!holdings.length&&<option value="BMRI">BMRI</option>}
@@ -222,7 +245,10 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
             <label>Tanggal pembayaran<input required type="date" max={today()} value={divDate}
               onChange={e=>setDivDate(e.target.value)}/></label>
           </div>
-          <button type="submit" className="primary" disabled={busy||!cashSet||
+          <p className="investment-form-note" role="status">{dividendPostingNote}</p>
+          {contributions<=0&&<p className="investment-price-warning" role="alert">
+            Kontribusi investor belum tercatat, pembagian dividen belum dapat dihitung.</p>}
+          <button type="submit" className="primary" disabled={busy||
             divAmount===null||contributions<=0||!hasTicker(divTicker)}>Simpan dividen</button>
         </form>
         <form className="card investment-ledger-card" onSubmit={e=>{
@@ -246,8 +272,11 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
             <label>Fee total (Rp)<input required type="number" min="0" step="1" value={buyFee} onChange={e=>setBuyFee(e.target.value)}/></label>
             <label>Tanggal<input required type="date" max={today()} value={buyDate} onChange={e=>setBuyDate(e.target.value)}/></label>
           </div>
-          <p>Dividen untuk reinvestasi: <strong>{rupiah(pool.dividend_cash_available)}</strong>.
-            Biaya pembelian: <strong>{cost===null?'—':rupiah(cost)}</strong></p>
+          <p>Total dividen tercatat: <strong>{rupiah(historicalDividendTotal)}</strong>.
+            Dividen yang tersedia sejak snapshot RDN: <strong>{rupiah(pool.dividend_cash_available)}</strong>.
+            Biaya pembelian: <strong>{cost===null?'—':rupiah(cost)}</strong>.</p>
+          {reinvestProblem&&<p className="investment-price-warning" role="status">
+            {reinvestProblem}</p>}
           <button type="submit" className="primary" disabled={busy||!reinvestReady||!hasTicker(buyTicker)}>Catat reinvestasi</button>
         </form>
       </div>

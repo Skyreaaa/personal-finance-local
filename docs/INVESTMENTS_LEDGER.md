@@ -15,13 +15,20 @@ Never delete legacy tables to simplify the Investments screen.
 - Actual residual brokerage cash (RDN) must be entered as a separate baseline.
   Schema v4 does not copy contribution amounts into this cash balance, which
   remains unknown until the operator verifies it.
-- Enter net dividends received. Every rupiah is attributed according to the
-  relative contributions, with deterministic largest-remainder rounding.
-  The allocation is stored at the time of dividend entry.
-- Reinvest received dividends using whole lots, purchase price and fees.
-  Purchase cost is deducted from received dividend cash and actual RDN.
-  Portfolio total lots and overall average buy update, while investor
-  percentages remain unchanged. No fictitious per-person lots are created.
+- Enter net dividends received, **including historical dividends** from
+  before the current RDN snapshot or before RDN has been entered at all.
+  Their entitlement is allocated to investors using deterministic largest-
+  remainder rounding, without inventing an actual cash balance.
+  Dividends on or before the dated RDN cash snapshot do **not** increase
+  that balance again. Only later receipts affect the tracked RDN balance.
+- Reinvest received dividends using whole lots, price and actual fees only
+  **after the RDN baseline date**. The full purchase cost must be funded
+  by eligible dividends actually received after that snapshot and no later
+  than the purchase date, and by sufficient available RDN. Earlier historical
+  dividends do not become spendable merely because they were recorded.
+  Purchase cost is deducted from RDN, total lots and average buy update,
+  and investor percentages remain unchanged. No fictitious per-person lots
+  or past broker buys are created.
 - Unrealized P/L = dated last close * shares - pooled cost basis.
   Individual unrealized gains/losses and estimated economic equity are
   allocated using each investor's proportional capital weight. Equity
@@ -39,8 +46,11 @@ Never delete legacy tables to simplify the Investments screen.
   Existing historical API routes remain for data recoverability.
 
 **Migration:** v3 to v4 is additive, with verified SQLite pre-upgrade backup.
-The operator must record the actual RDN balance at the baseline date and enter
-only *later* dividends and reinvestment transactions, to avoid double-counting.
+The operator must record the actual RDN balance on a verified as-of date.
+Historical dividend entries remain valid and visible for investor allocation,
+but receipts on or before that snapshot are excluded from the subsequent RDN
+cash flow. The investment form explains why an attempted reinvestment is
+unavailable and shows any shortfall rather than silently disabling the button.
 
 ---
 
