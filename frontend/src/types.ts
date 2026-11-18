@@ -69,6 +69,21 @@ export interface InvestmentTrade {
   id:number;date:string;ticker:string;side:'buy'|'sell';lots:number;
   price:number;fee:number;note:string;allocations:InvestmentTradeAllocation[];
 }
+export interface InvestmentOpeningAllocation {
+  participant_id:number;participant:string;lots:number;cost_basis:number;
+}
+export interface InvestmentOpeningPosition {
+  id:number;ticker:string;date:string;lots:number;
+  average_buy:number;cost_basis:number;note:string;
+  allocations:InvestmentOpeningAllocation[];
+}
+export interface InvestmentOpeningCash {
+  id:number;participant_id:number;participant:string;date:string;amount:number;note:string;
+}
+export interface InvestmentOpeningAudit {
+  id:number;event_type:'reverse_opening_position'|'reverse_opening_cash';
+  target_id:number;recorded_at:string;reason:string;
+}
 export interface InvestmentMarketDataStatus {
   provider:'manual'|'api_co_id';
   connection_status:'not_connected'|'configured';
@@ -97,6 +112,8 @@ export interface InvestmentAuditEntry {
 }
 export interface InvestmentLedger {
   overview:InvestmentOverview;cash_events:InvestmentCashEvent[];trades:InvestmentTrade[];
+  opening_positions:InvestmentOpeningPosition[];opening_cash:InvestmentOpeningCash[];
+  opening_audit_events:InvestmentOpeningAudit[];
   audit_events:InvestmentAuditEntry[];
 }
 export interface InvestmentBrokerAccount {

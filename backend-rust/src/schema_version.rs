@@ -9,7 +9,7 @@ use std::{
     io::Write,
     path::{Path,PathBuf}
 };
-pub const LATEST_VERSION:i64=2;
+pub const LATEST_VERSION:i64=3;
 
 fn initialized_legacy_schema(db:&Connection)->rusqlite::Result<bool>{
     let exists=db.query_row(
@@ -108,6 +108,15 @@ pub fn initialize_versioned(db:&Connection,path:&Path)->Result<(),Box<dyn Error>
             db.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at,description)
                  VALUES(2,?1,'Durable partitioned Gmail backfill windows')",
                  [Utc::now().to_rfc3339()])?;
+            db.pragma_update(None,"user_version",2)?;
+        }
+        if version<3 {
+            // Opening snapshot tables are created by investment_ledger::initialize
+            // inside this all-or-nothing migration transaction. Existing data
+            // receives a verified pre-upgrade backup before any schema changes.
+            db.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at,description)
+                VALUES(3,?1,'Investment opening stock and brokerage cash snapshots')",
+                [Utc::now().to_rfc3339()])?;
             db.pragma_update(None,"user_version",LATEST_VERSION)?;
         }
         Ok(())
@@ -185,6 +194,54 @@ mod tests{
             WHERE name='investment_participants'",[],|r|r.get(0)).unwrap();
         assert_eq!(old_tables,0);
         drop(legacy);drop(db);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn v2_upgrade_preserves_records_and_adds_opening_tables_after_backup(){
+        let folder=std::env::temp_dir().join(format!("pg-open-v3-{:016x}",random::<u64>()));
+        fs::create_dir_all(&folder).unwrap();
+        let path=folder.join("prior-v2.sqlite3");
+        let db=Connection::open(&path).unwrap();
+        crate::initialize(&db).unwrap();
+        db.execute_batch(
+            "DROP TABLE investment_opening_audit;
+             DROP TABLE investment_opening_cash;
+             DROP TABLE investment_opening_allocations;
+             DROP TABLE investment_opening_positions;
+             PRAGMA user_version=2;
+             UPDATE settings SET value='personal' WHERE key='data_mode';").unwrap();
+        db.execute(
+            "INSERT INTO transactions(source_id,date,merchant,amount,kind,method,category)
+             VALUES('preserved-v2-entry','2026-11-14','Pre-upgrade',25000,'expense','Manual','Other')",
+            []).unwrap();
+        initialize_versioned(&db,&path).unwrap();
+        let version:i64=db.query_row("PRAGMA user_version",[],|r|r.get(0)).unwrap();
+        assert_eq!(version,3);
+        let opening_tables:i64=db.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+             AND name IN ('investment_opening_positions','investment_opening_allocations',
+                'investment_opening_cash','investment_opening_audit')",
+            [],|r|r.get(0)).unwrap();
+        assert_eq!(opening_tables,4);
+        let saved:i64=db.query_row(
+            "SELECT amount FROM transactions WHERE source_id='preserved-v2-entry'",
+            [],|r|r.get(0)).unwrap();
+        assert_eq!(saved,25000);
+        let backups=fs::read_dir(folder.join("backups")).unwrap()
+            .filter_map(Result::ok).collect::<Vec<_>>();
+        assert_eq!(backups.len(),1);
+        let old=Connection::open(backups[0].path()).unwrap();
+        let has_open:i64=old.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE name='investment_opening_positions'",
+            [],|r|r.get(0)).unwrap();
+        assert_eq!(has_open,0);
+        let older:i64=old.query_row(
+            "SELECT amount FROM transactions WHERE source_id='preserved-v2-entry'",
+            [],|r|r.get(0)).unwrap();
+        assert_eq!(older,25000);
+        drop(old);drop(db);
         fs::remove_dir_all(folder).unwrap();
     }
     #[test]

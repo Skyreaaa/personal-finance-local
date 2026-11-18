@@ -22,6 +22,20 @@ export const api = {
     request<InvestmentModulePreference>('/features/investments',{
       method:'POST',body:JSON.stringify({enabled})}),
   investmentLedger: () => request<InvestmentLedger>('/investments/ledger'),
+  investmentOpeningPosition: (payload:{request_id:string;ticker:string;date:string;
+    lots:number;average_buy:string;note:string;allocations:{participant_id:number;lots:number}[]}) =>
+    request<{id:number;ok:boolean}>('/investments/opening/positions',{
+      method:'POST',body:JSON.stringify(payload)}),
+  investmentOpeningCash: (payload:{request_id:string;participant_id:number;
+    date:string;amount:number;note:string}) =>
+    request<{id:number;ok:boolean}>('/investments/opening/cash',{
+      method:'POST',body:JSON.stringify(payload)}),
+  reverseInvestmentOpeningPosition: (id:number,reason:string) =>
+    request<{ok:boolean}>('/investments/opening/positions/'+id+'/reverse',{
+      method:'POST',body:JSON.stringify({reason})}),
+  reverseInvestmentOpeningCash: (id:number,reason:string) =>
+    request<{ok:boolean}>('/investments/opening/cash/'+id+'/reverse',{
+      method:'POST',body:JSON.stringify({reason})}),
   investmentMarketDataStatus: () =>
     request<InvestmentMarketDataStatus>('/investments/market-data/status'),
   refreshInvestmentEod: () =>

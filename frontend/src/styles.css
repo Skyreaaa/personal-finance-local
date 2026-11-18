@@ -563,3 +563,17 @@
 .simulator-plan-alert p{font-size:13px;line-height:1.6;margin-top:8px;max-width:80ch}
 .simulator-plan-summary{padding-top:7px;border-top:1px solid var(--subtle);font-weight:700;color:var(--ink)}
 .simulator-field-error{color:#a53c27!important;font-size:12px!important;font-weight:700;line-height:1.45}
+
+
+/* Opening investment snapshots: use the existing Pennyglide card/form vocabulary. */
+.investment-opening-block{margin:22px 0;display:flex;flex-direction:column;gap:17px}
+.investment-opening-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:24px}
+.investment-opening-heading h3{font-size:23px;letter-spacing:-.6px;margin:9px 0 0}
+.investment-opening-heading>p{max-width:58ch;font-size:12px;line-height:1.7;color:var(--muted)}
+.investment-opening-stock .investment-trade-fields{grid-template-columns:repeat(2,minmax(0,1fr))}
+.investment-opening-cash .investment-form-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.investment-opening-preview{border:1px solid var(--subtle);background:var(--soft);border-radius:12px;padding:12px 15px;font-size:13px!important;font-weight:750;color:var(--ink)!important}
+.investment-opening-preview small{display:block;margin-top:6px;color:var(--muted);font-weight:500;font-size:11px}
+.investment-opening-block .investment-correction-action{margin-top:12px}
+@media(max-width:900px){.investment-opening-heading{display:block}.investment-opening-heading>p{margin-top:10px;max-width:none}}
+@media(max-width:520px){.investment-opening-stock .investment-trade-fields,.investment-opening-cash .investment-form-row{grid-template-columns:1fr}.investment-opening-heading h3{font-size:20px}}

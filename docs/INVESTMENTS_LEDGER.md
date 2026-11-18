@@ -34,23 +34,30 @@ On the enabled Investments tab, after saving a supported brokerage selection in 
 personal workspace:
 
 1. Add participant aliases (no identity/bank numbers requested).
-2. Record virtual capital contributions and withdrawals with dated notes.
-3. Record manual IDX share buys and sells with unit IDR prices, lot totals,
+2. Record **Opening Portfolio Position** per ticker: an as-of date, the total
+   already-owned lots, the broker's average buy (up to two decimal IDR/share),
+   and an exact whole-lot allocation across investors. The backend allocates
+   the integer-rupiah total cost basis proportionally, including rounding residue.
+   Opening positions are **not** recorded as BUYs or capital contributions.
+   Separately record each investor's initial **remaining brokerage cash/RDN**,
+   including an explicit zero balance, before normal trading/capital activity.
+3. Record virtual capital contributions and withdrawals with dated notes.
+4. Record manual IDX share buys and sells with unit IDR prices, lot totals,
    broker fees, and exact allocations per participant.
-4. Record dated manual market quotes. An optional license-gated vendor
+5. Record dated manual market quotes. An optional license-gated vendor
    EOD adapter exists but is OFF until vendor permission and API credentials
    are configured. It is never a real-time trading-price feed.
-5. View each participant's virtual cash, lots, cost basis, unrealized profit/loss
+6. View each participant's virtual cash, lots, cost basis, unrealized profit/loss
    when priced, and realized P/L; view consolidated holdings by ticker.
-6. Download a real XLSX workbook in Investments or through Reports.
-7. Download a **separate** personal finance XLSX in Reports, without combining
+7. Download a real XLSX workbook in Investments or through Reports.
+8. Download a **separate** personal finance XLSX in Reports, without combining
    all pooled assets with the account holder's personal net worth.
-8. Reverse the **latest active stock trade** or **latest recorded cash movement**
+9. Reverse the **latest active stock trade** or **latest recorded cash movement**
    with an explicit correction reason and confirmation. Original rows remain
    stored, and the active ledger is recalculated. Corrections that would leave
    negative participant virtual cash are rejected. Re-enter corrected details
    as a new record.
-9. View the correction audit journal and its Excel sheet. This is an
+10. View the correction audit journal and its Excel sheet. This is an
    application-level local audit, not a cryptographically tamper-proof audit.
 
 ### Important behavior
@@ -70,6 +77,19 @@ personal workspace:
 - Realized P/L = net proceeds - basis released. Unrealized P/L = dated
   manual/EOD market value minus remaining cost basis. Do not sum unrealized
   returns when any active ticker has no price.
+- Opening positions require exact per-investor **whole-lot allocation**, and
+  a ticker cannot already have an active trade or opening snapshot. Starting
+  average buy is preserved as integer cents; total and investor cost basis are
+  integer rupiah. This opening position represents **existing assets**, not a
+  historical reconstructed BUY or cash debit.
+- Initial broker/RDN cash is independent from the personal expense ledger
+  and from future capital contributions. One active snapshot per investor is
+  allowed, only while they have no dependent active cash movements or trades.
+- Opening stock/cash snapshots can be reversed with a reason only after their
+  dependent active transactions are reversed. The originals are retained
+  (soft void) and the correction is added to a dedicated opening-audit journal.
+- Recording a new brokerage account selection is disallowed after any stock
+  trade or historical opening snapshot exists, even when subsequently reversed.
 - Records are append-only in this phase: **record trades in chronological
   order**; backdated trades preceding the latest one are rejected.
 - Request IDs make accidental repeated form submissions idempotent.
@@ -89,7 +109,7 @@ personal workspace:
 
 ### Investments: GET /api/investments/report.xlsx
 
-The local browser downloads a workbook with **ten worksheets**:
+The local browser downloads a workbook with **eleven worksheets**:
 
 1. Ringkasan — pooled cash, remaining basis, manual valuations and P/L.
 2. Per Investor — participant-level virtual cash, cost basis, value and profit.
@@ -99,8 +119,11 @@ The local browser downloads a workbook with **ten worksheets**:
 6. Alokasi Lot — per-trade, per-investor allocations and realized basis/P/L.
 7. Mutasi Modal — virtual contributions and withdrawals with a sum formula.
 8. Riwayat Harga — daily/manual quote history, as-of dates and source.
-9. Audit Koreksi — reason, UTC timestamp, transaction ID and action.
-10. Catatan Laporan — accounting basis, source, risks and limitations.
+9. Posisi Awal — manually entered existing stocks and broker/RDN cash,
+   as-of dates, investor allocations and integer-rupiah cost basis.
+10. Audit Koreksi — reason, UTC timestamp, transaction ID and action, including
+    reversals of opening stock/cash snapshots.
+11. Catatan Laporan — accounting basis, source, risks and limitations.
 
 ### Personal finance: GET /api/reports/export.xlsx
 
@@ -117,6 +140,13 @@ claim of compliance with all financial reporting standards.
 ## API
 
 - GET /api/investments/ledger
+- POST /api/investments/opening/positions — request_id, ticker, date,
+  lots, average_buy (string, up to 2 decimals), allocations
+  [{participant_id,lots}], note
+- POST /api/investments/opening/cash — request_id, participant_id,
+  date, amount (whole IDR, may be 0), note
+- POST /api/investments/opening/positions/{id}/reverse — reason
+- POST /api/investments/opening/cash/{id}/reverse — reason
 - POST /api/investments/participants — name
 - POST /api/investments/cash — request_id, participant_id, direction,
   amount, date, note
@@ -146,7 +176,8 @@ never real-time. See [INVESTMENTS_MARKET_DATA.md](INVESTMENTS_MARKET_DATA.md).
 
 ## Tests and scope
 
-Rust unit tests cover two-investor allocation and fee rounding, average
+Rust unit tests cover opening stock and RDN balances, exact cost basis
+allocation and reversal guards, two-investor trade fee rounding, average
 cost basis, partial/full sale, mixed P/L, idempotency, missing-price N/A,
 cash overdraw, over-selling, wrong allocations and chronological validation.
 Both Excel workbooks are verified as valid XLSX ZIP archives. A synthetic

@@ -799,7 +799,11 @@ export default function App() {
               <p className="investment-form-note">No live quotes or verified Ajaib positions are loaded. You can enter a dated manual market price.</p>
             </div>
           </section>
-          {investmentAccount?.selected_by_user && personalMode && <InvestmentsLedgerPanel/>}
+          {investmentAccount?.selected_by_user && personalMode &&
+            <InvestmentsLedgerPanel onLedgerChange={()=>{
+              void api.investmentAccount().then(setInvestmentAccount)
+                .catch((err:Error)=>setBrokerError(err.message));
+            }}/> }
           <p className="investment-risk-note">Internal bookkeeping only. Pennyglide does not access your Ajaib account, place orders, receive funds, or establish legal ownership for participants. Check the brokerage's rules and applicable regulations before using a personal account to manage funds belonging to others.</p>
         </section>}
         {page === 'Reports' && <>

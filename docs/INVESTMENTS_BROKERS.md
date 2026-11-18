@@ -44,3 +44,12 @@ custody, brokerage connectivity or order execution.
   rejection of unknown providers and demo isolation.
 - TypeScript and Vite production build verify the tab and selector.
 - Manual browser/mobile visual tests remain to be performed.
+
+
+## Broker identity after opening balances
+
+Once an opening portfolio position, opening RDN cash snapshot, capital movement,
+or stock trade has been recorded, broker selection becomes read-only. This
+prevents historical opening balances from silently changing their brokerage
+identity. To use another broker, use a separate ledger/account; changing the
+selection does not transfer securities or cash.
