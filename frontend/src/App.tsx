@@ -112,7 +112,7 @@ function CategorySelector({ transaction, disabled, onSelect }: {
 
 
 export default function App() {
-  const {language,setLanguage,t,tx}=useLanguage();
+  const {language,setLanguage,t,tx:translatePair}=useLanguage();
   const localizedMonthLabel=new Intl.DateTimeFormat(
     language==='id'?'id-ID':'en-US',{month:'short',year:'numeric'}
   ).format(new Date()).toUpperCase();
@@ -509,10 +509,10 @@ export default function App() {
       <header className={'top-bar ' + (page === 'Transactions' ? 'activity-header' : '')}>
         <div className="headlines"><div className="eyebrow-mobile">{localizedMonthLabel} · {personalMode ? "PERSONAL" : "DEMO"}</div><h1>{page === 'Dashboard' ? <><span className="desktop-only-title">{t("Overview")}</span><span className="mobile-only-title">{t("Your money.")}</span></> : page === 'Transactions' ? <><span className="desktop-only-title">{t("Transactions")}</span><span className="mobile-only-title">{t("Activity")}</span></> : t(page === 'Goals' ? 'Savings goals' : page === 'Simulator' ? 'Before you buy' : page)}</h1><p>{t(page === 'Dashboard' ? 'Your money, prioritized.' : page === 'Transactions' ? (gmailConnected ? 'Review imported transactions · check every suggestion' : 'Review demo transactions · Gmail import not connected') : page === 'Investments' ? 'Your brokerage account and future holdings.' : page === 'Simulator' ? 'A better buying decision starts with a plan.' : page === 'Goals' ? 'Make room for the things that matter.' : 'Financial clarity, without a spreadsheet.')}</p></div>
         <div className="header-actions">
-          <label className="language-switch" htmlFor="pennyglide-language" title={tx('Bahasa tampilan','Display language')}>
-            <span>{tx('Bahasa','Language')}</span>
+          <label className="language-switch" htmlFor="pennyglide-language" title={translatePair('Bahasa tampilan','Display language')}>
+            <span>{translatePair('Bahasa','Language')}</span>
             <select id="pennyglide-language" value={language}
-              aria-label={tx('Bahasa tampilan','Display language')}
+              aria-label={translatePair('Bahasa tampilan','Display language')}
               onChange={e=>setLanguage(e.target.value==='en'?'en':'id')}>
               <option value="id">ID</option><option value="en">EN</option>
             </select>
@@ -843,14 +843,14 @@ export default function App() {
           <div className="report-main"><section className="card texture-grid reveal" style={{ '--order': 3 } as CSSProperties}><h2>{t("Income and expenses")}</h2><p>{t("Based only on transactions stored locally")}</p>{report?.months.map((m, i) => <div className="report-month" key={m.month}><strong>{m.month}</strong><div className="stacked-bar"><span className="income-bar" style={{ width: `${m.income / Math.max(m.income, m.expense, 1) * 100}%` }} /><span className="expense-bar" style={{ width: `${m.expense / Math.max(m.income, m.expense, 1) * 100}%` }} /></div><small>{currency(m.income)} in · {currency(m.expense)} out</small><span className="sr-only">Month {i + 1}</span></div>)}</section><section className="card texture-grain reveal" style={{ '--order': 4 } as CSSProperties}><h2>{t("Spending breakdown")}</h2><p>{t("Categories use your stored corrections")}</p><div className="category-list">{reportCategories.map(([name, amount]) => <div className="category-row" key={name}><div><span>{name}</span><span>{compact(amount)}</span></div><Progress value={amount / maxReportCategory * 100}/></div>)}</div></section></div>
         </>}
       </main>}
-      <footer className="app-footer" aria-label={tx('Informasi aplikasi','Application information')}>
+      <footer className="app-footer" aria-label={translatePair('Informasi aplikasi','Application information')}>
         <div className="app-footer-brand">
           <strong>pennyglide</strong>
           <span>{t('Local-first personal finance')}</span>
         </div>
         <p>{t('Your records stay on your device.')}</p>
         <div className="app-footer-meta">
-          <span>{tx('Ruang kerja keuangan pribadi','Personal finance workspace')}</span>
+          <span>{translatePair('Ruang kerja keuangan pribadi','Personal finance workspace')}</span>
           <span aria-hidden="true">·</span>
           <span>© {new Date().getFullYear()} PennyGlide</span>
         </div>
