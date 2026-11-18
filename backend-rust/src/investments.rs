@@ -38,7 +38,10 @@ fn has_investment_records(db:&Connection)->ApiResult<bool>{
         "SELECT (SELECT COUNT(*) FROM investment_trades) +
                 (SELECT COUNT(*) FROM investment_cash_events) +
                 (SELECT COUNT(*) FROM investment_opening_positions) +
-                (SELECT COUNT(*) FROM investment_opening_cash)",
+                (SELECT COUNT(*) FROM investment_opening_cash) +
+                (SELECT COUNT(*) FROM investment_pool_cash_baseline) +
+                (SELECT COUNT(*) FROM investment_pool_dividends) +
+                (SELECT COUNT(*) FROM investment_pool_reinvestments)",
         [],|r|r.get(0))?;
     Ok(count>0)
 }

@@ -7,6 +7,7 @@ mod local_auth;
 mod features;
 mod investments;
 mod investment_ledger;
+mod investment_pool;
 mod investment_market;
 mod finance_export;
 mod mandiri;
@@ -686,6 +687,7 @@ fn initialize(db:&Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS ix_gmail_candidates_status ON gmail_candidates(status);
     "#)?;
     investment_ledger::initialize(db)?;
+    investment_pool::initialize(db)?;
     investment_market::initialize(db)?;
     let initialized:Option<String>=db.query_row("SELECT value FROM settings WHERE key='initialized'",[],|r|r.get(0)).optional()?;
     if initialized.is_some() {return Ok(())}
@@ -767,6 +769,10 @@ async fn main() -> Result<(),Box<dyn std::error::Error>> {
     let investments_router=Router::new()
         .route("/api/investments/brokers",get(investments::list_brokers))
         .route("/api/investments/account",get(investments::get_account).post(investments::save_account))
+        .route("/api/investments/pool",get(investment_pool::get_pool))
+        .route("/api/investments/pool/cash",post(investment_pool::set_cash))
+        .route("/api/investments/pool/dividends",post(investment_pool::add_dividend))
+        .route("/api/investments/pool/reinvestments",post(investment_pool::add_reinvestment))
         .route("/api/investments/ledger",get(investment_ledger::get_ledger))
         .route("/api/investments/opening/positions",post(investment_ledger::create_opening_position))
         .route("/api/investments/opening/cash",post(investment_ledger::create_opening_cash))

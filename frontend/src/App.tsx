@@ -791,14 +791,10 @@ export default function App() {
             <a href="https://ojk.go.id/id/kanal/pasar-modal/data-dan-statistik/data-perusahaan-efek/default.aspx"
               target="_blank" rel="noopener noreferrer">Check official OJK directory</a>
           </section>
-          <section className="investment-next-step" aria-label="Investment ledger availability">
-            <div>
-              <div className="kicker">MANUAL PORTFOLIO RECORDS</div>
-              <h3>{investmentAccount?.selected_by_user ? 'Investment ledger ready.' : 'Save your brokerage to begin.'}</h3>
-              <p>Record participant aliases, virtual contributions, allocated lots and buy/sell history without accessing your securities account.</p>
-              <p className="investment-form-note">No live quotes or verified Ajaib positions are loaded. You can enter a dated manual market price.</p>
-            </div>
-          </section>
+          {!investmentAccount?.selected_by_user&&<p className="investment-price-warning">
+            Pilih broker untuk membuka portofolio gabungan. Kontribusi modal lama
+            menentukan persentase dan tidak dihitung sebagai cash sekuritas.
+          </p>}
           {investmentAccount?.selected_by_user && personalMode &&
             <InvestmentsLedgerPanel onLedgerChange={()=>{
               void api.investmentAccount().then(setInvestmentAccount)

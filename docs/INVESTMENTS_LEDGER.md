@@ -1,3 +1,49 @@
+## Pooled investment model (current Investments UI)
+
+The previous per-investor transaction ledger is preserved in SQLite for
+recovery and compatibility, but its tabs and entry forms are no longer shown.
+Never delete legacy tables to simplify the Investments screen.
+
+- Historical contributions for Rianti (Rp4,000,000), Suastika (Rp15,000,000),
+  Rafha (Rp3,000,000), and Gilang (Rp2,000,000) establish 16.6667%, 62.5%,
+  12.5%, and 8.3333% economic ownership of the pooled portfolio.
+  The actual amounts are queried from active contribution events. Historical
+  contributions are **NOT current brokerage cash**.
+- Opening shares require only total current lots and one overall average buy
+  per ticker. No past buy prices or investor-specific historical lots are
+  invented. Legacy trades are not double-counted.
+- Actual residual brokerage cash (RDN) must be entered as a separate baseline.
+  Schema v4 does not copy contribution amounts into this cash balance, which
+  remains unknown until the operator verifies it.
+- Enter net dividends received. Every rupiah is attributed according to the
+  relative contributions, with deterministic largest-remainder rounding.
+  The allocation is stored at the time of dividend entry.
+- Reinvest received dividends using whole lots, purchase price and fees.
+  Purchase cost is deducted from received dividend cash and actual RDN.
+  Portfolio total lots and overall average buy update, while investor
+  percentages remain unchanged. No fictitious per-person lots are created.
+- Unrealized P/L = dated last close * shares - pooled cost basis.
+  Individual unrealized gains/losses and estimated economic equity are
+  allocated using each investor's proportional capital weight. Equity
+  includes actual brokerage cash once; never adds historic contributions again.
+- The EOD connector requires the Pennyglide backend environment variables
+  PENNYGLIDE_EOD_API_CO_ID_KEY and PENNYGLIDE_EOD_LICENSE_CONFIRMED=true,
+  an active ticker, then manual refresh or
+  PENNYGLIDE_EOD_AUTO_REFRESH=true. Key presence alone is not a successful
+  quote. The UI displays last EOD dates and diagnostic error codes.
+- Old BUY/SELL records are preserved, but deliberately omitted from the pooled
+  position if their economic effect cannot be reconciled with the opening lot
+  snapshot. The new UI shows an unreconciled-record warning.
+- Routes: GET /api/investments/pool; POST /api/investments/pool/cash,
+  /api/investments/pool/dividends, and /api/investments/pool/reinvestments.
+  Existing historical API routes remain for data recoverability.
+
+**Migration:** v3 to v4 is additive, with verified SQLite pre-upgrade backup.
+The operator must record the actual RDN balance at the baseline date and enter
+only *later* dividends and reinvestment transactions, to avoid double-counting.
+
+---
+
 # Pennyglide Investments Ledger — Manual Internal Accounting
 
 This feature adds an accounting-oriented portfolio tracker for a **single personally

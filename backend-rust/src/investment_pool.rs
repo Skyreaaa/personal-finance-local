@@ -1,0 +1,559 @@
+//! Aggregate pooled investment dashboard.
+//! Capital contributions are *economic ownership weights*, never live broker cash.
+use crate::{invalid,lock,ApiError,ApiResult,AppState};
+use crate::investment_ledger::personal_account;
+use axum::{extract::State,http::StatusCode,Json};
+use chrono::{Local,NaiveDate,Utc};
+use rusqlite::{params,Connection,OptionalExtension};
+use serde::{Deserialize,Serialize};
+use serde_json::{json,Value};
+use std::collections::{BTreeMap,BTreeSet};
+
+const LIMIT:i64=1_000_000_000_000;
+const LOT_SIZE:i64=100;
+pub fn initialize(db:&Connection)->rusqlite::Result<()>{
+    db.execute_batch(r#"
+        CREATE TABLE IF NOT EXISTS investment_pool_cash_baseline(
+          id INTEGER PRIMARY KEY CHECK(id=1),
+          amount INTEGER NOT NULL CHECK(amount>=0),
+          as_of TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+          recorded_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS investment_pool_dividends(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          request_id TEXT NOT NULL UNIQUE,
+          ticker TEXT NOT NULL REFERENCES investment_assets(ticker),
+          paid_on TEXT NOT NULL,
+          amount INTEGER NOT NULL CHECK(amount>0),
+          note TEXT NOT NULL DEFAULT '',
+          recorded_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS investment_pool_dividend_rights(
+          dividend_id INTEGER NOT NULL REFERENCES investment_pool_dividends(id),
+          participant_id INTEGER NOT NULL REFERENCES investment_participants(id),
+          amount INTEGER NOT NULL CHECK(amount>=0),
+          contribution_at_record INTEGER NOT NULL CHECK(contribution_at_record>0),
+          PRIMARY KEY(dividend_id,participant_id)
+        );
+        CREATE TABLE IF NOT EXISTS investment_pool_reinvestments(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          request_id TEXT NOT NULL UNIQUE,
+          ticker TEXT NOT NULL REFERENCES investment_assets(ticker),
+          traded_on TEXT NOT NULL,
+          lots INTEGER NOT NULL CHECK(lots>0),
+          price_per_share INTEGER NOT NULL CHECK(price_per_share>0),
+          fee INTEGER NOT NULL CHECK(fee>=0),
+          cost INTEGER NOT NULL CHECK(cost>0),
+          note TEXT NOT NULL DEFAULT '',
+          recorded_at TEXT NOT NULL
+        );
+    "#)
+}
+fn date(raw:&str)->ApiResult<String>{
+    let d=NaiveDate::parse_from_str(raw,"%Y-%m-%d").map_err(|_|invalid("Date must use YYYY-MM-DD"))?;
+    if d.to_string()!=raw||d>Local::now().date_naive(){return Err(invalid("Date cannot be in the future"))}
+    Ok(raw.into())
+}
+fn ticker(raw:&str)->ApiResult<String>{
+    let t=raw.trim().to_ascii_uppercase();
+    if t.len()<2||t.len()>8||!t.bytes().all(|x|x.is_ascii_uppercase()||x.is_ascii_digit()){
+        return Err(invalid("Ticker must contain 2-8 letters or digits"))
+    }
+    Ok(t)
+}
+fn request_id(raw:&str)->ApiResult<()>{
+    if !(8..=128).contains(&raw.len())||
+        !raw.bytes().all(|x|x.is_ascii_alphanumeric()||x==b'-'||x==b'_'){
+        return Err(invalid("Invalid request identifier"))
+    }
+    Ok(())
+}
+fn note(raw:&str)->ApiResult<String>{
+    let n=raw.trim();
+    if n.chars().count()>200||n.chars().any(char::is_control){
+        return Err(invalid("Note cannot exceed 200 characters"))
+    }
+    Ok(n.into())
+}
+#[derive(Clone,Debug,Serialize)]
+struct Capital {id:i64,name:String,amount:i64}
+fn capital(db:&Connection)->ApiResult<Vec<Capital>>{
+    let mut stmt=db.prepare(
+        "SELECT p.id,p.name,COALESCE(SUM(CASE WHEN c.direction='contribution'
+            AND r.cash_event_id IS NULL THEN c.amount ELSE 0 END),0)
+         FROM investment_participants p
+         LEFT JOIN investment_cash_events c ON c.participant_id=p.id
+         LEFT JOIN investment_cash_reversals r ON r.cash_event_id=c.id
+         GROUP BY p.id,p.name ORDER BY p.id")?;
+    let iter=stmt.query_map([],|r|Ok(Capital{
+        id:r.get(0)?,name:r.get(1)?,amount:r.get(2)?
+    }))?;
+    let rows=iter.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+// Largest-remainder method: every dividend rupiah is allocated exactly once.
+// Same policy for signed portfolio P/L, preserving total even with negative values.
+fn allocate(amount:i64,capital:&[Capital])->ApiResult<Vec<(i64,i64)>>{
+    if capital.is_empty(){return Ok(vec![])}
+    let total:i128=capital.iter().map(|p|i128::from(p.amount)).sum();
+    if total<=0{return Err(invalid("Record historical investor contributions before allocating returns"))}
+    let magnitude=i128::from(amount).abs();
+    let mut results=Vec::with_capacity(capital.len());
+    let mut assigned=0i128;
+    for p in capital{
+        let weighted=magnitude*i128::from(p.amount.max(0));
+        let quotient=weighted/total;
+        let remainder=weighted%total;
+        assigned+=quotient;
+        results.push((p.id,quotient,remainder));
+    }
+    let mut remaining=magnitude-assigned;
+    let mut priority=(0..results.len()).collect::<Vec<_>>();
+    priority.sort_by(|&a,&b|
+        results[b].2.cmp(&results[a].2).then_with(||results[a].0.cmp(&results[b].0)));
+    for idx in priority{
+        if remaining==0{break}
+        results[idx].1+=1;remaining-=1;
+    }
+    results.into_iter().map(|(id,value,_)|
+        Ok((id,i64::try_from(if amount<0{-value}else{value})
+            .map_err(|_|invalid("Allocation overflow"))?))).collect()
+}
+#[derive(Serialize)]
+struct Position{
+    ticker:String,lots:i64,average_buy:f64,cost_basis:i64,
+    close:Option<i64>,close_as_of:Option<String>,price_source:Option<String>,
+    market_value:Option<i64>,unrealized_pnl:Option<i64>,
+}
+fn positions(db:&Connection)->ApiResult<Vec<Position>>{
+    let mut stmt=db.prepare(
+        "SELECT ticker,SUM(shares),SUM(cost_basis)
+         FROM investment_opening_positions
+         WHERE voided_at IS NULL GROUP BY ticker")?;
+    let seed=stmt.query_map([],|r|Ok((
+        r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?
+    )))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut rows=BTreeMap::<String,(i64,i64)>::new();
+    for(ticker,shares,basis)in seed{rows.insert(ticker,(shares,basis));}
+    let mut buys=db.prepare(
+        "SELECT ticker,lots,price_per_share,fee FROM investment_pool_reinvestments ORDER BY id")?;
+    let items=buys.query_map([],|r|Ok((
+        r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?
+    )))?;
+    for item in items{
+        let(ticker,lots,price,fee)=item?;
+        let shares=lots.checked_mul(LOT_SIZE).ok_or_else(||invalid("Share overflow"))?;
+        let cost=shares.checked_mul(price).and_then(|v|v.checked_add(fee))
+            .ok_or_else(||invalid("Reinvestment overflow"))?;
+        let item=rows.entry(ticker).or_insert((0,0));
+        item.0=item.0.checked_add(shares).ok_or_else(||invalid("Share overflow"))?;
+        item.1=item.1.checked_add(cost).ok_or_else(||invalid("Basis overflow"))?;
+    }
+    let vendor=crate::investment_market::stored_quotes(db)?.into_iter()
+        .map(|q|(q.ticker,(q.close,q.date))).collect::<BTreeMap<_,_>>();
+    let mut output=Vec::new();
+    for(ticker,(shares,basis))in rows{
+        if shares<=0{continue}
+        let manual:Option<(i64,String)>=db.query_row(
+            "SELECT price_per_share,price_as_of FROM investment_quotes WHERE ticker=?1",
+            [&ticker],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let quote=match(manual,vendor.get(&ticker)){
+            (Some((p,d)),Some((_,vd))) if d.as_str()>=vd.as_str() =>Some((p,d,"manual".to_string())),
+            (_,Some((v,vd)))=>Some((*v,vd.clone(),"api_co_id".to_string())),
+            (Some((p,d)),None)=>Some((p,d,"manual".to_string())),
+            _=>None,
+        };
+        let market=quote.as_ref().map(|(p,_,_)|shares.checked_mul(*p)
+            .ok_or_else(||invalid("Market value overflow"))).transpose()?;
+        output.push(Position{
+            ticker,lots:shares/LOT_SIZE,average_buy:basis as f64/shares as f64,
+            cost_basis:basis,close:quote.as_ref().map(|x|x.0),
+            close_as_of:quote.as_ref().map(|x|x.1.clone()),
+            price_source:quote.as_ref().map(|x|x.2.clone()),
+            market_value:market,unrealized_pnl:market.map(|v|v-basis),
+        });
+    }
+    Ok(output)
+}
+#[derive(Debug,Serialize)]
+struct Cash {as_of:Option<String>,initial:Option<i64>,balance:Option<i64>}
+fn cash(db:&Connection)->ApiResult<Cash>{
+    let initial:Option<(i64,String)>=db.query_row(
+        "SELECT amount,as_of FROM investment_pool_cash_baseline WHERE id=1",
+        [],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let dividends:i64=db.query_row("SELECT COALESCE(SUM(amount),0) FROM investment_pool_dividends",
+        [],|r|r.get(0))?;
+    let purchases:i64=db.query_row("SELECT COALESCE(SUM(cost),0) FROM investment_pool_reinvestments",
+        [],|r|r.get(0))?;
+    let balance=initial.as_ref().map(|(amount,_)|amount.checked_add(dividends)
+        .and_then(|v|v.checked_sub(purchases)).ok_or_else(||invalid("Brokerage cash overflow")))
+        .transpose()?;
+    Ok(Cash{as_of:initial.as_ref().map(|x|x.1.clone()),
+        initial:initial.as_ref().map(|x|x.0),balance})
+}
+fn available_dividend(db:&Connection)->ApiResult<i64>{
+    let received:i64=db.query_row("SELECT COALESCE(SUM(amount),0) FROM investment_pool_dividends",
+        [],|r|r.get(0))?;
+    let spent:i64=db.query_row("SELECT COALESCE(SUM(cost),0) FROM investment_pool_reinvestments",
+        [],|r|r.get(0))?;
+    Ok(received.saturating_sub(spent))
+}
+fn summary(db:&Connection)->ApiResult<Value>{
+    personal_account(db)?;
+    let investors=capital(db)?;
+    let total:i64=investors.iter().try_fold(0i64,|acc,p|
+        acc.checked_add(p.amount).ok_or_else(||invalid("Capital contribution total overflow")))?;
+    let holdings=positions(db)?;
+    let cash_state=cash(db)?;
+    let basis=holdings.iter().try_fold(0i64,|a,p|
+        a.checked_add(p.cost_basis).ok_or_else(||invalid("Portfolio cost basis overflow")))?;
+    let complete=holdings.iter().all(|p|p.market_value.is_some());
+    let market=if complete{Some(holdings.iter().try_fold(0i64,|a,p|
+        a.checked_add(p.market_value.unwrap_or(0)).ok_or_else(||invalid("Market total overflow")))?)}else{None};
+    let pnl=market.map(|v|v-basis);
+    let profit_shares=if let Some(value)=pnl{allocate(value,&investors)?}else{Vec::new()};
+    let mut rights=BTreeMap::<i64,i64>::new();
+    let mut stmt=db.prepare(
+        "SELECT participant_id,COALESCE(SUM(amount),0) FROM investment_pool_dividend_rights
+         GROUP BY participant_id")?;
+    let rights_iter=stmt.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)))?;
+    for row in rights_iter{let(id,value)=row?;rights.insert(id,value);}
+    let mut div_stmt=db.prepare(
+        "SELECT id,ticker,paid_on,amount,note FROM investment_pool_dividends ORDER BY id DESC")?;
+    let dividends=div_stmt.query_map([],|r|Ok(json!({
+        "id":r.get::<_,i64>(0)?,"ticker":r.get::<_,String>(1)?,
+        "date":r.get::<_,String>(2)?,"amount":r.get::<_,i64>(3)?,
+        "note":r.get::<_,String>(4)?
+    })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut reinvest_stmt=db.prepare(
+        "SELECT id,ticker,traded_on,lots,price_per_share,fee,cost,note
+         FROM investment_pool_reinvestments ORDER BY id DESC")?;
+    let mut rights_stmt=db.prepare(
+        "SELECT p.name,a.amount
+         FROM investment_pool_dividend_rights a
+         JOIN investment_participants p ON p.id=a.participant_id
+         WHERE a.dividend_id=?1 ORDER BY p.id")?;
+    let mut dividend_rows=dividends;
+    for dividend in &mut dividend_rows{
+        let id=dividend["id"].as_i64().unwrap_or(0);
+        let portions=rights_stmt.query_map([id],|r|Ok(json!({
+            "investor":r.get::<_,String>(0)?,"amount":r.get::<_,i64>(1)?
+        })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        dividend["allocations"]=json!(portions);
+    }
+    let reinvestments=reinvest_stmt.query_map([],|r|Ok(json!({
+        "id":r.get::<_,i64>(0)?,"ticker":r.get::<_,String>(1)?,
+        "date":r.get::<_,String>(2)?,"lots":r.get::<_,i64>(3)?,
+        "price":r.get::<_,i64>(4)?,"fee":r.get::<_,i64>(5)?,
+        "cost":r.get::<_,i64>(6)?,"note":r.get::<_,String>(7)?
+    })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let ownership=investors.iter().map(|p|{
+        let contribution=p.amount.max(0);
+        let percent=if total>0{contribution as f64/total as f64*100.0}else{0.0};
+        let value=pnl.and_then(|_|profit_shares.iter().find(|(id,_)|*id==p.id).map(|(_,v)|*v));
+        let equity=if let (Some(v),Some(c))=(market,cash_state.balance){
+            allocate(v+c,&investors).ok()
+                .and_then(|items|items.into_iter().find(|(id,_)|*id==p.id).map(|(_,v)|v))
+        }else{None};
+        json!({"id":p.id,"name":p.name,"contribution":contribution,
+            "ownership_percent":percent,"unrealized_pnl":value,
+            "dividends_received":rights.get(&p.id).copied().unwrap_or(0),
+            "estimated_equity":equity})
+    }).collect::<Vec<_>>();
+    let uncategorized_events:i64=db.query_row(
+        "SELECT COUNT(*) FROM investment_trades t WHERE NOT EXISTS
+         (SELECT 1 FROM investment_trade_reversals r WHERE r.trade_id=t.id)",[],
+        |r|r.get(0))?;
+    let total_equity=match(market,cash_state.balance){
+        (Some(m),Some(c))=>m.checked_add(c),_=>None
+    };
+    Ok(json!({
+        "investors":ownership,"contribution_total":total,"positions":holdings,
+        "total_cost_basis":basis,"market_value":market,"unrealized_pnl":pnl,
+        "cash":cash_state,"total_equity":total_equity,
+        "dividend_cash_available":available_dividend(db)?,
+        "dividends":dividend_rows,"reinvestments":reinvestments,
+        "legacy_trades_unreconciled":uncategorized_events,
+        "disclaimer":"Contributions establish internal economic percentages; not liquid broker cash, not legal shareholder records. EOD quotes are dated, never live."
+    }))
+}
+pub async fn get_pool(State(s):State<AppState>)->ApiResult<Json<Value>>{
+    let db=lock(&s)?;
+    Ok(Json(summary(&db)?))
+}
+#[derive(Deserialize)]
+pub struct CashInput{amount:i64,as_of:String,#[serde(default)]note:String}
+fn record_cash(db:&mut Connection,input:&CashInput)->ApiResult<()>{
+    personal_account(db)?;
+    if !(0..=LIMIT).contains(&input.amount){return Err(invalid("Cash must be a valid whole-rupiah balance"))}
+    let when=date(&input.as_of)?;
+    let note=note(&input.note)?;
+    let has:Option<i64>=db.query_row(
+        "SELECT id FROM investment_pool_cash_baseline WHERE id=1",[],|r|r.get(0)).optional()?;
+    let has_events:i64=db.query_row(
+        "SELECT (SELECT COUNT(*) FROM investment_pool_dividends) +
+                (SELECT COUNT(*) FROM investment_pool_reinvestments)",[],|r|r.get(0))?;
+    if has.is_some()&&has_events>0{return Err(ApiError(StatusCode::CONFLICT,
+        "Opening brokerage cash is locked after dividends or reinvestments. Do not overwrite history.".into()))}
+    let tx=db.transaction()?;
+    tx.execute("INSERT INTO investment_pool_cash_baseline(id,amount,as_of,note,recorded_at)
+                VALUES(1,?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET
+                amount=excluded.amount,as_of=excluded.as_of,note=excluded.note,
+                recorded_at=excluded.recorded_at",
+        params![input.amount,when,note,Utc::now().to_rfc3339()])?;
+    tx.commit()?;Ok(())
+}
+pub async fn set_cash(State(s):State<AppState>,Json(input):Json<CashInput>)->ApiResult<Json<Value>>{
+    let mut db=lock(&s)?;record_cash(&mut db,&input)?;Ok(Json(json!({"ok":true})))
+}
+#[derive(Deserialize)]
+pub struct DividendInput{
+    request_id:String,ticker:String,date:String,amount:i64,
+    #[serde(default)]note:String
+}
+fn record_dividend(db:&mut Connection,input:&DividendInput)->ApiResult<i64>{
+    personal_account(db)?;request_id(&input.request_id)?;
+    let ticker=ticker(&input.ticker)?;
+    let date=date(&input.date)?;let note=note(&input.note)?;
+    if !(1..=LIMIT).contains(&input.amount){return Err(invalid("Enter positive net dividend in IDR"))}
+    if let Some((id,prior_ticker,prior_date,prior_amount,prior_note))=db.query_row(
+        "SELECT id,ticker,paid_on,amount,note
+         FROM investment_pool_dividends WHERE request_id=?1",
+        [&input.request_id],|r|Ok((
+            r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+            r.get::<_,i64>(3)?,r.get::<_,String>(4)?
+        ))).optional()?{
+        if prior_ticker==ticker&&prior_date==date&&prior_amount==input.amount&&prior_note==note{
+            return Ok(id)
+        }
+        return Err(ApiError(StatusCode::CONFLICT,
+            "Dividend request ID was already used for different data".into()))
+    }
+    if cash(db)?.initial.is_none(){return Err(invalid("Enter actual brokerage cash balance first"))}
+    let baseline=cash(db)?.as_of.ok_or_else(||invalid("Enter brokerage cash baseline"))?;
+    if date<baseline{return Err(invalid("Dividend must be dated on or after the cash baseline"))}
+    let latest_reinvest:Option<String>=db.query_row(
+        "SELECT MAX(traded_on) FROM investment_pool_reinvestments",[],|r|r.get(0))?;
+    if latest_reinvest.as_deref().is_some_and(|d|date.as_str()<d){
+        return Err(invalid("Dividend date cannot precede recorded reinvestments"))
+    }
+    let holdings=positions(db)?;
+    if !holdings.iter().any(|p|p.ticker==ticker){
+        return Err(invalid("Dividend ticker must be in existing portfolio holdings"))
+    }
+    let investors=capital(db)?;
+    let shares=allocate(input.amount,&investors)?;
+    let contribution=investors.iter().map(|p|(p.id,p.amount))
+        .collect::<BTreeMap<_,_>>();
+    let tx=db.transaction()?;
+    tx.execute("INSERT INTO investment_pool_dividends
+        (request_id,ticker,paid_on,amount,note,recorded_at) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![input.request_id,ticker,date,input.amount,note,Utc::now().to_rfc3339()])?;
+    let id=tx.last_insert_rowid();
+    for (pid,amount)in shares{
+        if let Some(weight)=contribution.get(&pid){
+            if *weight>0{
+                tx.execute("INSERT INTO investment_pool_dividend_rights
+                  (dividend_id,participant_id,amount,contribution_at_record)
+                  VALUES(?1,?2,?3,?4)",params![id,pid,amount,weight])?;
+            }
+        }
+    }
+    tx.commit()?;Ok(id)
+}
+pub async fn add_dividend(State(s):State<AppState>,Json(input):Json<DividendInput>)
+    ->ApiResult<(StatusCode,Json<Value>)>{
+    let mut db=lock(&s)?;
+    let id=record_dividend(&mut db,&input)?;
+    Ok((StatusCode::CREATED,Json(json!({"ok":true,"id":id}))))
+}
+#[derive(Deserialize)]
+pub struct ReinvestInput{
+    request_id:String,ticker:String,date:String,lots:i64,price:i64,
+    #[serde(default)]fee:i64,#[serde(default)]note:String
+}
+fn reinvest(db:&mut Connection,input:&ReinvestInput)->ApiResult<i64>{
+    personal_account(db)?;request_id(&input.request_id)?;
+    let ticker=ticker(&input.ticker)?;
+    let date=date(&input.date)?;let note=note(&input.note)?;
+    if input.lots<=0||input.lots>100_000||input.price<=0||input.price>100_000_000
+        ||input.fee<0||input.fee>LIMIT{return Err(invalid("Invalid lots, price or fee"))}
+    if let Some((id,old_ticker,old_date,old_lots,old_price,old_fee,old_note))=db.query_row(
+        "SELECT id,ticker,traded_on,lots,price_per_share,fee,note
+         FROM investment_pool_reinvestments WHERE request_id=?1",
+        [&input.request_id],|r|Ok((
+            r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+            r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?,
+            r.get::<_,String>(6)?
+        ))).optional()?{
+        if old_ticker==ticker&&old_date==date&&old_lots==input.lots&&
+            old_price==input.price&&old_fee==input.fee&&old_note==note{return Ok(id)}
+        return Err(ApiError(StatusCode::CONFLICT,
+            "Reinvestment request ID was already used for different data".into()))
+    }
+    let cost=input.lots.checked_mul(LOT_SIZE).and_then(|n|n.checked_mul(input.price))
+        .and_then(|n|n.checked_add(input.fee)).ok_or_else(||invalid("Reinvestment amount overflow"))?;
+    if cost>LIMIT{return Err(invalid("Reinvestment exceeds supported amount"))}
+    if !positions(db)?.iter().any(|p|p.ticker==ticker){
+        return Err(invalid("Reinvest only into a ticker already held in the pooled portfolio"))
+    }
+    let baseline=cash(db)?.as_of.ok_or_else(||invalid("Enter brokerage cash baseline"))?;
+    if date<baseline{return Err(invalid("Reinvestment cannot predate cash baseline"))}
+    let latest_dividend:Option<String>=db.query_row(
+        "SELECT MAX(paid_on) FROM investment_pool_dividends",[],|r|r.get(0))?;
+    if latest_dividend.as_deref().is_some_and(|d|date.as_str()<d){
+        return Err(invalid("Reinvestment cannot predate the latest recorded dividend"))
+    }
+    let latest_reinvest:Option<String>=db.query_row(
+        "SELECT MAX(traded_on) FROM investment_pool_reinvestments",[],|r|r.get(0))?;
+    if latest_reinvest.as_deref().is_some_and(|d|date.as_str()<d){
+        return Err(invalid("Reinvestment date must follow previous reinvestment"))
+    }
+    let available=available_dividend(db)?;
+    if cost>available{return Err(invalid("Reinvestment exceeds dividend cash received. Accumulate more net dividends first."))}
+    let broker=cash(db)?.balance.ok_or_else(||invalid("Enter actual brokerage cash balance first"))?;
+    if cost>broker{return Err(invalid("Insufficient actual brokerage cash for reinvestment"))}
+    let tx=db.transaction()?;
+    tx.execute("INSERT INTO investment_pool_reinvestments
+      (request_id,ticker,traded_on,lots,price_per_share,fee,cost,note,recorded_at)
+      VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+      params![input.request_id,ticker,date,input.lots,input.price,input.fee,cost,note,Utc::now().to_rfc3339()])?;
+    let id=tx.last_insert_rowid();tx.commit()?;Ok(id)
+}
+pub async fn add_reinvestment(State(s):State<AppState>,Json(input):Json<ReinvestInput>)
+    ->ApiResult<(StatusCode,Json<Value>)>{
+    let mut db=lock(&s)?;let id=reinvest(&mut db,&input)?;
+    Ok((StatusCode::CREATED,Json(json!({"ok":true,"id":id}))))
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn investor(id:i64,amount:i64)->Capital{
+        Capital{id,name:format!("Investor {id}"),amount}
+    }
+    fn fixture()->Connection{
+        let db=Connection::open_in_memory().unwrap();
+        crate::initialize(&db).unwrap();
+        db.execute(
+            "INSERT INTO settings(key,value) VALUES('data_mode','personal')
+             ON CONFLICT(key) DO UPDATE SET value='personal'",[]).unwrap();
+        db.execute(
+            "INSERT INTO investment_accounts(id,broker_code,account_type,updated_at)
+             VALUES(1,'XC','personal','2026-11-01')",[]).unwrap();
+        for(name,amount)in[
+            ("Rianti",4_000_000),("Suastika",15_000_000),
+            ("Rafha",3_000_000),("Gilang",2_000_000)
+        ]{
+            db.execute(
+                "INSERT INTO investment_participants(name,created_at) VALUES(?1,'2026-11-01')",
+                [name]).unwrap();
+            let pid=db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO investment_cash_events(
+                    request_id,participant_id,direction,amount,event_date,note,recorded_at)
+                 VALUES(?1,?2,'contribution',?3,'2026-11-01','','2026-11-01')",
+                params![format!("contribution-{pid:04}"),pid,amount]).unwrap();
+        }
+        db.execute(
+            "INSERT INTO investment_assets(ticker,exchange,shares_per_lot) VALUES('BMRI','IDX',100)",
+            []).unwrap();
+        db.execute(
+            "INSERT INTO investment_opening_positions(
+                request_id,ticker,as_of,shares,average_buy_cents,cost_basis,note,recorded_at)
+             VALUES('pooled-opening-2026','BMRI','2026-11-01',1000,432125,4321250,'','2026-11-01')",
+            []).unwrap();
+        db
+    }
+    #[test]
+    fn confirmed_contributions_are_ownership_not_brokerage_cash(){
+        let db=fixture();
+        let summary=summary(&db).unwrap();
+        assert_eq!(summary["contribution_total"],24_000_000);
+        assert_eq!(summary["cash"]["initial"],Value::Null);
+        assert_eq!(summary["cash"]["balance"],Value::Null);
+        assert_eq!(summary["total_cost_basis"],4_321_250);
+        assert_eq!(summary["positions"][0]["lots"],10);
+        assert_eq!(summary["legacy_trades_unreconciled"],0);
+        let c=capital(&db).unwrap();
+        assert_eq!(c.iter().map(|p|p.amount).collect::<Vec<_>>(),
+            vec![4_000_000,15_000_000,3_000_000,2_000_000]);
+        let weights=summary["investors"].as_array().unwrap();
+        assert!((weights[0]["ownership_percent"].as_f64().unwrap()-16.666666667).abs()<0.0001);
+        assert_eq!(weights[1]["ownership_percent"].as_f64().unwrap(),62.5);
+        assert_eq!(weights[2]["ownership_percent"].as_f64().unwrap(),12.5);
+        assert!((weights[3]["ownership_percent"].as_f64().unwrap()-8.333333333).abs()<0.0001);
+    }
+    #[test]
+    fn dividend_and_reinvestment_update_cash_lots_average_and_rights(){
+        let mut db=fixture();
+        db.execute(
+            "INSERT INTO investment_quotes(
+                ticker,price_per_share,price_as_of,source,recorded_at)
+             VALUES('BMRI',5000,'2026-11-01','manual','2026-11-01')",[]).unwrap();
+        record_cash(&mut db,&CashInput{amount:0,as_of:"2026-11-01".into(),
+            note:String::new()}).unwrap();
+        let div=DividendInput{
+            request_id:"pool-dividend-0001".into(),ticker:"BMRI".into(),
+            date:"2026-11-02".into(),amount:240_000,note:String::new(),
+        };
+        let id=record_dividend(&mut db,&div).unwrap();
+        assert_eq!(record_dividend(&mut db,&div).unwrap(),id);
+        let mut stmt=db.prepare(
+            "SELECT amount FROM investment_pool_dividend_rights
+             WHERE dividend_id=?1 ORDER BY participant_id").unwrap();
+        let parts=stmt.query_map([id],|r|r.get::<_,i64>(0)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        drop(stmt);
+        assert_eq!(parts,vec![40_000,150_000,30_000,20_000]);
+        assert_eq!(cash(&db).unwrap().balance,Some(240_000));
+        assert_eq!(available_dividend(&db).unwrap(),240_000);
+        let buy=ReinvestInput{
+            request_id:"pool-buy-00000001".into(),ticker:"BMRI".into(),
+            date:"2026-11-03".into(),lots:1,price:2_000,fee:500,
+            note:String::new(),
+        };
+        let buy_id=reinvest(&mut db,&buy).unwrap();
+        assert_eq!(reinvest(&mut db,&buy).unwrap(),buy_id);
+        let portfolio=summary(&db).unwrap();
+        assert_eq!(portfolio["positions"][0]["lots"],11);
+        assert_eq!(portfolio["total_cost_basis"],4_521_750);
+        assert_eq!(portfolio["cash"]["balance"],39_500);
+        assert_eq!(portfolio["dividend_cash_available"],39_500);
+        assert_eq!(portfolio["market_value"],5_500_000);
+        assert_eq!(portfolio["unrealized_pnl"],978_250);
+        assert_eq!(portfolio["total_equity"],5_539_500);
+        assert_eq!(portfolio["investors"][1]["ownership_percent"],62.5);
+        assert_eq!(portfolio["investors"][1]["dividends_received"],150_000);
+        let fake_expenses:i64=db.query_row(
+            "SELECT COUNT(*) FROM transactions WHERE category='Investment'",[],|r|r.get(0)).unwrap();
+        assert_eq!(fake_expenses,0);
+    }
+    #[test]
+    fn reinvestment_cannot_spend_legacy_contributions_or_unreceived_dividends(){
+        let mut db=fixture();
+        record_cash(&mut db,&CashInput{amount:500_000,as_of:"2026-11-01".into(),
+            note:String::new()}).unwrap();
+        let buy=ReinvestInput{
+            request_id:"pool-buy-unfunded".into(),ticker:"BMRI".into(),
+            date:"2026-11-02".into(),lots:1,price:2_000,fee:0,
+            note:String::new(),
+        };
+        assert!(reinvest(&mut db,&buy).is_err()); // RDN alone is not a dividend.
+        let bad=DividendInput{
+            request_id:"pool-dividend-before".into(),ticker:"BMRI".into(),
+            date:"2026-10-30".into(),amount:300_000,note:String::new(),
+        };
+        assert!(record_dividend(&mut db,&bad).is_err()); // baseline may include it.
+        assert_eq!(cash(&db).unwrap().balance,Some(500_000));
+        assert_eq!(summary(&db).unwrap()["contribution_total"],24_000_000);
+    }
+    #[test]
+    fn preserves_exact_ownership_weights_and_dividend_pennies(){
+        let c=[investor(1,4_000_000),investor(2,15_000_000),
+               investor(3,3_000_000),investor(4,2_000_000)];
+        let dividend=allocate(2_400_000,&c).unwrap();
+        assert_eq!(dividend,vec![(1,400_000),(2,1_500_000),(3,300_000),(4,200_000)]);
+        assert_eq!(allocate(1,&c).unwrap().iter().map(|x|x.1).sum::<i64>(),1);
+        assert_eq!(allocate(-241,&c).unwrap().iter().map(|x|x.1).sum::<i64>(),-241);
+    }
+}

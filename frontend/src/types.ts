@@ -84,6 +84,25 @@ export interface InvestmentOpeningAudit {
   id:number;event_type:'reverse_opening_position'|'reverse_opening_cash';
   target_id:number;recorded_at:string;reason:string;
 }
+export interface PooledInvestor {
+  id:number;name:string;contribution:number;ownership_percent:number;
+  unrealized_pnl:number|null;dividends_received:number;estimated_equity:number|null;
+}
+export interface PooledHolding {
+  ticker:string;lots:number;average_buy:number;cost_basis:number;
+  close:number|null;close_as_of:string|null;price_source:string|null;
+  market_value:number|null;unrealized_pnl:number|null;
+}
+export interface PooledCash {as_of:string|null;initial:number|null;balance:number|null}
+export interface PooledDividend {id:number;ticker:string;date:string;amount:number;note:string;allocations:{investor:string;amount:number}[]}
+export interface PooledReinvestment {id:number;ticker:string;date:string;lots:number;price:number;fee:number;cost:number;note:string}
+export interface PooledInvestment {
+  investors:PooledInvestor[];contribution_total:number;positions:PooledHolding[];
+  total_cost_basis:number;market_value:number|null;unrealized_pnl:number|null;
+  cash:PooledCash;total_equity:number|null;dividend_cash_available:number;
+  dividends:PooledDividend[];reinvestments:PooledReinvestment[];
+  legacy_trades_unreconciled:number;disclaimer:string;
+}
 export interface InvestmentMarketDataStatus {
   provider:'manual'|'api_co_id';
   connection_status:'not_connected'|'configured';

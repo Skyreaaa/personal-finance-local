@@ -577,3 +577,36 @@
 .investment-opening-block .investment-correction-action{margin-top:12px}
 @media(max-width:900px){.investment-opening-heading{display:block}.investment-opening-heading>p{margin-top:10px;max-width:none}}
 @media(max-width:520px){.investment-opening-stock .investment-trade-fields,.investment-opening-cash .investment-form-row{grid-template-columns:1fr}.investment-opening-heading h3{font-size:20px}}
+
+
+/* Pooled investments: one continuous workflow, no nested ledger tabs. */
+.pooled{display:flex;flex-direction:column;gap:19px;margin-top:22px}
+.pooled-header{display:flex;align-items:flex-start;justify-content:space-between;gap:20px}
+.pooled-header h2{font-size:24px;letter-spacing:-.7px;margin:8px 0}
+.pooled-header p{max-width:70ch;color:var(--muted);font-size:13px;line-height:1.7}
+.pooled-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+.pooled-stats>article{display:flex;flex-direction:column;gap:13px;min-width:0;padding:20px}
+.pooled-stats strong{font-size:clamp(17px,2.2vw,28px);letter-spacing:-.8px;word-break:break-word}
+.pooled-stats small{font-size:11px;font-weight:750;color:var(--muted)}
+.pooled-stats p{font-size:11px;color:var(--muted);line-height:1.5;margin:0}
+.pooled>.card{padding:24px}
+.pooled .investment-ledger-card h3{margin-bottom:8px}
+.pooled .investment-ledger-card p{line-height:1.65}
+.pooled .investment-table{min-width:740px}
+.pooled-status{display:flex;flex-wrap:wrap;gap:12px;margin:15px 0}
+.pooled-status>span{font-size:12px;padding:9px 12px;border-radius:9px;background:var(--soft);border:1px solid var(--subtle)}
+.pooled-forms{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
+.pooled-forms>.card{min-width:0;padding:24px}
+.pooled-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:end;margin:15px 0}
+.pooled-fields label{margin:0}
+.pooled-fields label input,.pooled-fields label select{width:100%}
+.pooled-fields button{align-self:end}
+.pooled-confirm{display:flex!important;flex-direction:row!important;gap:10px;align-items:flex-start}
+.pooled-confirm input{width:16px!important;flex:none;margin:3px 0 0}
+.pooled-event{display:grid;grid-template-columns:1fr auto;gap:6px 12px;padding:11px 0;border-bottom:1px solid var(--subtle);font-size:12px}
+.pooled-event small{grid-column:1/-1;color:var(--muted);line-height:1.5}
+.pooled-event:last-child{border-bottom:0}
+.pooled-event span{color:var(--muted)}
+@media(max-width:1080px){.pooled-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:760px){.pooled-forms{grid-template-columns:1fr}.pooled-header{display:block}.pooled-header button{margin-top:10px}}
+@media(max-width:510px){.pooled-stats,.pooled-fields{grid-template-columns:1fr}.pooled>.card,.pooled-forms>.card{padding:18px}.pooled-event{grid-template-columns:1fr}.pooled-event span{display:block;margin-top:5px}}

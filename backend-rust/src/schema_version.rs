@@ -9,7 +9,7 @@ use std::{
     io::Write,
     path::{Path,PathBuf}
 };
-pub const LATEST_VERSION:i64=3;
+pub const LATEST_VERSION:i64=4;
 
 fn initialized_legacy_schema(db:&Connection)->rusqlite::Result<bool>{
     let exists=db.query_row(
@@ -117,6 +117,15 @@ pub fn initialize_versioned(db:&Connection,path:&Path)->Result<(),Box<dyn Error>
             db.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at,description)
                 VALUES(3,?1,'Investment opening stock and brokerage cash snapshots')",
                 [Utc::now().to_rfc3339()])?;
+            db.pragma_update(None,"user_version",3)?;
+        }
+        if version<4{
+            // Pooled cash must start unknown: historical capital contributions
+            // are never migrated into a liquid RDN cash balance.
+            db.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version,applied_at,description)
+                 VALUES(4,?1,'Pooled ownership, independent brokerage cash, dividends and reinvestments')",
+                [Utc::now().to_rfc3339()])?;
             db.pragma_update(None,"user_version",LATEST_VERSION)?;
         }
         Ok(())
@@ -197,6 +206,47 @@ mod tests{
         fs::remove_dir_all(folder).unwrap();
     }
 
+
+    #[test]
+    fn v3_to_v4_keeps_contributions_without_minting_brokerage_cash(){
+        let folder=std::env::temp_dir().join(format!("pg-pooled-v4-{:016x}",random::<u64>()));
+        fs::create_dir_all(&folder).unwrap();
+        let path=folder.join("old-v3.sqlite3");
+        let db=Connection::open(&path).unwrap();
+        crate::initialize(&db).unwrap();
+        db.execute("UPDATE settings SET value='personal' WHERE key='data_mode'",[]).unwrap();
+        db.execute("INSERT INTO investment_participants(name,created_at)
+            VALUES('Rianti','2026-11-01')",[]).unwrap();
+        db.execute("INSERT INTO investment_cash_events(
+            request_id,participant_id,direction,amount,event_date,note,recorded_at)
+            VALUES('legacy-capital-0001',1,'contribution',4000000,'2026-11-01','','2026-11-01')",[]).unwrap();
+        db.execute_batch(
+            "DROP TABLE investment_pool_dividend_rights;
+             DROP TABLE investment_pool_dividends;
+             DROP TABLE investment_pool_reinvestments;
+             DROP TABLE investment_pool_cash_baseline;
+             PRAGMA user_version=3;").unwrap();
+        initialize_versioned(&db,&path).unwrap();
+        let version:i64=db.query_row("PRAGMA user_version",[],|r|r.get(0)).unwrap();
+        assert_eq!(version,LATEST_VERSION);
+        let contributed:i64=db.query_row(
+            "SELECT SUM(amount) FROM investment_cash_events WHERE direction='contribution'",
+            [],|r|r.get(0)).unwrap();
+        assert_eq!(contributed,4_000_000);
+        let rdn:i64=db.query_row(
+            "SELECT COUNT(*) FROM investment_pool_cash_baseline",[],|r|r.get(0)).unwrap();
+        assert_eq!(rdn,0);
+        let backups=fs::read_dir(folder.join("backups")).unwrap()
+            .filter_map(Result::ok).collect::<Vec<_>>();
+        assert_eq!(backups.len(),1);
+        let old=Connection::open(backups[0].path()).unwrap();
+        let prev_version:i64=old.query_row("PRAGMA user_version",[],|r|r.get(0)).unwrap();
+        assert_eq!(prev_version,3);
+        let old_capital:i64=old.query_row(
+            "SELECT SUM(amount) FROM investment_cash_events",[],|r|r.get(0)).unwrap();
+        assert_eq!(old_capital,4_000_000);
+        drop(old);drop(db);fs::remove_dir_all(folder).unwrap();
+    }
     #[test]
     fn v2_upgrade_preserves_records_and_adds_opening_tables_after_backup(){
         let folder=std::env::temp_dir().join(format!("pg-open-v3-{:016x}",random::<u64>()));
@@ -217,7 +267,7 @@ mod tests{
             []).unwrap();
         initialize_versioned(&db,&path).unwrap();
         let version:i64=db.query_row("PRAGMA user_version",[],|r|r.get(0)).unwrap();
-        assert_eq!(version,3);
+        assert_eq!(version,LATEST_VERSION);
         let opening_tables:i64=db.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
              AND name IN ('investment_opening_positions','investment_opening_allocations',
