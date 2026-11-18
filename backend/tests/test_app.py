@@ -1,7 +1,7 @@
 import pytest
 from datetime import date
 from fastapi.testclient import TestClient
-from app.main import app, month_totals, projected_monthly_capacity, wellness_for_month
+from app.main import app, month_totals, projected_monthly_capacity, wellness_for_month, planning_scenarios
 
 
 @pytest.fixture
@@ -80,4 +80,47 @@ def test_simulator_reports_required_contribution_even_with_zero_capacity(client)
     assert result["needed"] == 2_000_000
     assert result["required_monthly"] == 333_334
     assert result["monthly_shortfall"] == 333_334
-    assert result["scenarios"][1]["months"] is None
+    assert result["monthly_capacity"] >= 0
+    assert result["planned_monthly"] == 0
+    assert result["plan_supported"] is False
+    assert len(result["scenarios"]) == 1
+    assert result["scenarios"][0]["months"] is None
+
+
+def test_planned_scenarios_are_distinct_even_when_recorded_capacity_is_zero(client):
+    r = client.get("/api/simulator", params={
+        "price": 2_400_000, "saved": 0, "target_months": 24
+    })
+    assert r.status_code == 200
+    data = r.json()
+    assert data["required_monthly"] == 100_000
+    assert data["planned_monthly"] == 100_000
+    assert data["plan_source"] == "target"
+    assert [(s["monthly"], s["months"]) for s in data["scenarios"]] == [
+        (75_000, 32), (100_000, 24), (125_000, 20)
+    ]
+
+
+def test_custom_contribution_is_separate_from_actual_monthly_capacity(client):
+    base = client.get("/api/simulator", params={"price": 2_000_000, "target_months": 6}).json()
+    manual = client.get("/api/simulator", params={
+        "price": 2_000_000, "target_months": 6, "planned_monthly": 400_000
+    })
+    assert manual.status_code == 200
+    data = manual.json()
+    assert data["monthly_capacity"] == base["monthly_capacity"]
+    assert data["planned_monthly"] == 400_000
+    assert data["plan_source"] == "user"
+    assert data["planned_months"] == 5
+    assert data["scenarios"][1]["months"] == 5
+    assert data["plan_monthly_gap"] == max(0, 400_000 - data["monthly_capacity"])
+    assert client.get("/api/simulator", params={"price": 2_000_000,
+        "planned_monthly": 0}).status_code == 422
+
+
+def test_plan_helper_handles_funded_and_tiny_targets():
+    assert planning_scenarios(0, 0, False) == []
+    assert len(planning_scenarios(1, 1, False)) == 2
+    assert [x["monthly"] for x in planning_scenarios(2_400_000, 100_000, False)] == [
+        75_000, 100_000, 125_000
+    ]

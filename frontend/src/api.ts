@@ -61,7 +61,8 @@ export const api = {
       method:'POST',body:JSON.stringify(entry),
     }),
   reports: () => request<Report>('/reports'),
-  simulator: (price: number, saved: number, monthly?: number, targetMonths = 6) => request<Simulation>(`/simulator?price=${Math.max(1, Math.round(price))}&saved=${Math.max(0, Math.round(saved))}&target_months=${Math.max(1, Math.min(120, Math.round(targetMonths)))}${monthly === undefined ? '' : `&monthly=${Math.round(monthly)}`}`),
+  simulator: (price: number, saved: number, monthly?: number, targetMonths = 6, plannedMonthly?: number) =>
+    request<Simulation>(`/simulator?price=${Math.max(1, Math.round(price))}&saved=${Math.max(0, Math.round(saved))}&target_months=${Math.max(1, Math.min(120, Math.round(targetMonths)))}${monthly === undefined ? '' : `&monthly=${Math.round(monthly)}`}${plannedMonthly === undefined ? '' : `&planned_monthly=${Math.round(plannedMonthly)}`}`),
   correctCategory: (id: number, category: string, remember_merchant: boolean) => request<{ ok: boolean }>(`/transactions/${id}/category`, { method: 'PATCH', body: JSON.stringify({ category, remember_merchant }) }),
   createGoal: (name: string, target: number) => request<Goal>('/goals', { method: 'POST', body: JSON.stringify({ name, target }) }),
   allocate: (id: number, amount: number) => request<{ ok: boolean }>(`/goals/${id}/allocate`, { method: 'POST', body: JSON.stringify({ amount }) }),

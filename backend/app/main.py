@@ -252,37 +252,61 @@ def reconcile(payload: BalanceUpdate):
         return money_state(db)
 
 
+def planning_scenarios(needed: int, monthly_plan: int, user_plan: bool):
+    """Hypothetical savings schedules; never an affordability forecast."""
+    if needed <= 0:
+        return []
+    if monthly_plan == 0:
+        return [{"label": "No contribution", "monthly": 0, "months": None}]
+
+    def item(label, rate):
+        return {"label": label, "monthly": rate, "months": (needed + rate - 1) // rate}
+
+    slower = max(1, monthly_plan * 3 // 4)
+    faster = min(1_000_000_000_000, (monthly_plan * 5 + 3) // 4)
+    choices = []
+    if slower < monthly_plan:
+        choices.append(item("Slower pace (75%)", slower))
+    choices.append(item("Your plan" if user_plan else "Meet target", monthly_plan))
+    if faster > monthly_plan:
+        choices.append(item("Faster pace (125%)", faster))
+    return choices
+
+
 @app.get("/api/simulator")
 def simulator(price: int = Query(gt=0, le=1_000_000_000_000),
               saved: int = Query(default=0, ge=0, le=1_000_000_000_000),
               monthly: int | None = Query(default=None, ge=0, le=1_000_000_000_000),
+              planned_monthly: int | None = Query(default=None, gt=0, le=1_000_000_000_000),
               target_months: int = Query(default=6, ge=1, le=120)):
     with connect() as db:
         rows = transactions(db)
-        historical, basis, history_count = projected_monthly_capacity(rows, date.today())
+        capacity, basis, history_count = projected_monthly_capacity(rows, date.today())
         current = month_totals(rows, date.today().strftime("%Y-%m"), True)
-        realistic = historical if monthly is None else monthly
-        if monthly is not None:
-            basis = "manual_contribution"
     needed = max(0, price - saved)
     required = (needed + target_months - 1) // target_months
+    user_plan = planned_monthly is not None or monthly is not None
+    plan = (planned_monthly if planned_monthly is not None
+            else monthly if monthly is not None else required)
     explanations = {
-        "manual_contribution": "User-entered monthly plan; not derived from transactions.",
         "current_month_deficit": "Recorded spending exceeds income this month. Capacity is zero; partial-month activity is not treated as a full-month forecast.",
         "insufficient_history": "Fewer than two completed months contain both recorded income and expenses. Capacity is not assumed from the unfinished current month.",
         "completed_months_average": "Average net cash flow of recorded eligible transactions in two or three completed calendar months. Coverage may still be incomplete.",
     }
-    def scenario(label, rate):
-        months = (needed + rate - 1) // rate if rate > 0 else (0 if needed == 0 else None)
-        return {"label": label, "monthly": rate, "months": months}
-    return {"price": price, "saved": saved, "needed": needed, "monthly_capacity": realistic,
-            "target_months": target_months, "required_monthly": required,
-            "monthly_shortfall": max(0, required - realistic),
-            "capacity_basis": basis, "capacity_explanation": explanations[basis],
+    return {"price": price, "saved": saved, "needed": needed,
+            "monthly_capacity": capacity, "capacity_basis": basis,
+            "capacity_explanation": explanations[basis],
             "completed_months_used": history_count, "month_to_date": current,
-            "scenarios": [scenario("Conservative", int(realistic * .7)), scenario("Realistic", realistic),
-                          scenario("Optimistic", int(realistic * 1.2))],
-            "disclaimer": "Planning estimate only. Historical months may have missing transactions; November is not treated as a complete month. No money is moved."}
+            "target_months": target_months, "required_monthly": required,
+            "monthly_shortfall": max(0, required - capacity),
+            "planned_monthly": plan,
+            "planned_months": ((needed + plan - 1) // plan if plan > 0
+                               else 0 if needed == 0 else None),
+            "plan_source": "user" if user_plan else "target",
+            "plan_monthly_gap": max(0, plan - capacity),
+            "plan_supported": needed == 0 or (plan > 0 and capacity >= plan),
+            "scenarios": planning_scenarios(needed, plan, user_plan),
+            "disclaimer": "Planning examples, not guaranteed affordability. Actual capacity comes from recorded transactions; hypothetical contributions do not change the budget. No money is moved."}
 
 
 @app.get("/api/reports")

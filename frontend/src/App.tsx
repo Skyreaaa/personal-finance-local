@@ -133,6 +133,7 @@ export default function App() {
   const [price, setPrice] = useState('2400000');
   const [saved, setSaved] = useState('0');
   const [targetMonths, setTargetMonths] = useState('6');
+  const [plannedMonthly, setPlannedMonthly] = useState('');
   const [drawer, setDrawer] = useState<Drawer>('none');
   const [review, setReview] = useState<Transaction | null>(null);
   const [category, setCategory] = useState('Food & drinks');
@@ -206,13 +207,19 @@ export default function App() {
     const p = Math.max(1, Math.round(Number(price) || 1));
     const s = Math.max(0, Math.round(Number(saved) || 0));
     const months = Math.max(1, Math.min(120, Math.round(Number(targetMonths) || 6)));
+    const manual = plannedMonthly.trim();
+    const manualValue = manual === '' ? undefined : Number(manual);
     let active = true;
     setSim(null); // A new input must not display a previous simulation as current.
-    void api.simulator(p, s, undefined, months)
+    if (manualValue !== undefined &&
+      (!Number.isSafeInteger(manualValue) || manualValue <= 0 || manualValue > 1_000_000_000_000)) {
+      return () => { active = false; };
+    }
+    void api.simulator(p, s, undefined, months, manualValue)
       .then(result => { if (active) setSim(result); })
       .catch(e => { if (active) setError((e as Error).message); });
     return () => { active = false; };
-  }, [page, price, saved, targetMonths, data]);
+  }, [page, price, saved, targetMonths, plannedMonthly, data]);
 
   function openIncomeForm(){
     setIncomeDate(todayLocal());
@@ -317,6 +324,9 @@ export default function App() {
   const estimatedPurchaseRemaining = Math.max(0, Math.round(Number(price) || 0) - Math.round(Number(saved) || 0));
   const requestedHorizon = Math.max(1, Math.min(120, Math.round(Number(targetMonths) || 6)));
   const requiredMonthly = sim?.required_monthly ?? Math.ceil(estimatedPurchaseRemaining / requestedHorizon);
+  const manualPlanValue = Number(plannedMonthly);
+  const manualPlanInvalid = plannedMonthly.trim() !== '' &&
+    (!Number.isSafeInteger(manualPlanValue) || manualPlanValue <= 0 || manualPlanValue > 1_000_000_000_000);
   const available = data?.balance.available ?? 0;
   const reviewed = useMemo(() => tx.filter(t => t.needs_review), [tx]);
   const pendingTotal = Math.max(data?.review_count ?? 0, reviewed.length + gmailCandidates.length);
@@ -699,16 +709,41 @@ export default function App() {
           </div>
         </>}
         {page === 'Simulator' && <>
-          <div className="simulator-layout"><section className="card simulator-form texture-contour reveal"><div className="kicker">PLANNED PURCHASE</div><h2>Should I buy it?</h2><label>Purchase price (IDR)<input inputMode="numeric" type="number" min="1" value={price} onChange={e => setPrice(e.target.value)} /></label><label>Already saved (IDR)<input inputMode="numeric" type="number" min="0" value={saved} onChange={e => setSaved(e.target.value)} /></label><label>Target time (months)<input inputMode="numeric" type="number" min="1" max="120" value={targetMonths} onChange={e => setTargetMonths(e.target.value)} /></label><p className="muted">The target contribution is calculated even when monthly capacity is zero.</p></section><section className="card capacity-card texture-rings reveal" style={{ '--order': 1 } as CSSProperties}><div className="kicker">ESTIMATED MONTHLY CAPACITY</div><div className="big-number">{sim ? currency(sim.monthly_capacity) : 'Calculating…'}</div><Pill tone={sim?.monthly_capacity ? 'green' : 'peach'}>{sim?.monthly_capacity ? 'History-based estimate' : 'No reliable surplus'}</Pill><p>{sim?.capacity_explanation ?? 'Checking completed months and current-month cash flow…'}</p></section></div>
+          <div className="simulator-layout"><section className="card simulator-form texture-contour reveal"><div className="kicker">PLANNED PURCHASE</div><h2>Should I buy it?</h2><label>Purchase price (IDR)<input inputMode="numeric" type="number" min="1" value={price} onChange={e => setPrice(e.target.value)} /></label><label>Already saved (IDR)<input inputMode="numeric" type="number" min="0" value={saved} onChange={e => setSaved(e.target.value)} /></label><label>Target time (months)<input inputMode="numeric" type="number" min="1" max="120" value={targetMonths} onChange={e => setTargetMonths(e.target.value)} /></label>
+              <label>Planned saving per month (IDR, optional)<input inputMode="numeric" type="number" min="1" max="1000000000000" placeholder={'Auto: ' + currency(requiredMonthly)} value={plannedMonthly} aria-invalid={manualPlanInvalid} onChange={e => setPlannedMonthly(e.target.value)} /></label>
+              {manualPlanInvalid && <p className="simulator-field-error" role="alert">Enter a positive whole-rupiah monthly amount, or leave the field blank.</p>}
+              <p className="muted">Leave the planned amount blank to use the monthly contribution needed for your target. This is a hypothetical plan, not money you have available.</p></section><section className="card capacity-card texture-rings reveal" style={{ '--order': 1 } as CSSProperties}><div className="kicker">ESTIMATED MONTHLY CAPACITY</div><div className="big-number">{sim ? currency(sim.monthly_capacity) : 'Calculating…'}</div><Pill tone={sim?.monthly_capacity ? 'green' : 'peach'}>{sim?.monthly_capacity ? 'History-based estimate' : 'No reliable surplus'}</Pill><p>{sim?.capacity_explanation ?? 'Checking completed months and current-month cash flow…'}</p></section></div>
           <div className="simulator-layout">
             <section className="card capacity-card texture-contour reveal"><div className="kicker">REMAINING TO FUND</div><div className="big-number">{currency(sim?.needed ?? estimatedPurchaseRemaining)}</div><p>Price minus money already saved.</p></section>
             <section className="card capacity-card texture-grid reveal"><div className="kicker">REQUIRED PER MONTH · {requestedHorizon} MONTHS</div><div className="big-number">{currency(requiredMonthly)}</div>
               <p>{estimatedPurchaseRemaining === 0 ? 'Target already funded.' :
                 sim?.monthly_capacity && sim.monthly_capacity >= requiredMonthly ?
-                'The estimate meets this target, but is not a guarantee.' :
-                'At current capacity, the funding gap is ' + currency(sim?.monthly_shortfall ?? requiredMonthly) + ' per month.'}</p></section>
+                'Recorded capacity may support the target, but is not guaranteed.' :
+                'Estimated capacity falls short by ' + currency(sim?.monthly_shortfall ?? requiredMonthly) + ' per month.'}</p>
+              {sim && sim.needed > 0 && <p className="simulator-plan-summary">Plan: {currency(sim.planned_monthly ?? requiredMonthly)}/month
+                {sim.planned_months != null ? ' · Estimated ' + sim.planned_months + ' months' : ' · No completion timeline'}</p>}
+            </section>
           </div>
-          <div className="section-head"><h2>Explore scenarios</h2><p>Illustrative projections, not guarantees</p></div><div className="scenario-grid">{sim?.scenarios.map((s: Scenario, i: number) => <div key={s.label} className={`card scenario-card texture-${i === 1 ? 'stack' : 'none'} reveal ${i === 1 ? 'selected' : ''}`} style={{ '--order': i + 2 } as CSSProperties}><div className="kicker">{s.label}</div><strong>{s.months === null ? 'Not feasible yet' : `${s.months} months`}</strong><span>{currency(s.monthly)} / month</span>{i === 1 && <Pill tone="lime">Balanced scenario</Pill>}</div>)}</div><p className="footnote">The simulator does not withdraw money, guarantee returns, or independently verify your bank balance.</p><button className="primary" onClick={() => { changePage('Goals'); setCreateGoal(true); setGoalTarget(price); }}>Turn into savings goal <ArrowRight size={17} /></button>
+          {sim && sim.needed > 0 && !sim.plan_supported && <div className="simulator-plan-alert" role="status">
+            <strong>Planning target is not covered by recorded cash flow</strong>
+            <p>The selected plan assumes {currency(sim.planned_monthly ?? requiredMonthly)} per month.
+              Estimated capacity is {currency(sim.monthly_capacity)}; the difference is {currency(sim.plan_monthly_gap ?? requiredMonthly)} per month.
+              This is a hypothetical contribution, not an available balance or a financial guarantee.</p>
+          </div>}
+          <div className="section-head"><h2>Explore saving plans</h2><p>Hypothetical monthly contributions · not affordability forecasts</p></div>
+          <div className="scenario-grid">
+            {sim?.scenarios.map((scenario: Scenario, i: number) => {
+              const selected = scenario.label === 'Meet target' || scenario.label === 'Your plan';
+              return <div key={scenario.label} className={`card scenario-card texture-${selected ? 'stack' : 'none'} reveal ${selected ? 'selected' : ''}`} style={{ '--order': i + 2 } as CSSProperties}>
+                <div className="kicker">{scenario.label}</div>
+                <strong>{scenario.months === null ? 'No timeline' : scenario.months === 0 ? 'Already funded' : `${scenario.months} months`}</strong>
+                <span>{currency(scenario.monthly)} / month</span>
+                {selected && <Pill tone="lime">{scenario.label === 'Your plan' ? 'Your assumption' : 'Target-based plan'}</Pill>}
+              </div>;
+            })}
+          </div>
+          {sim && sim.scenarios.length === 0 && <p className="footnote">This purchase is already fully funded by the saved amount entered above.</p>}
+          <p className="footnote">{sim?.disclaimer ?? 'Illustrative scenarios are not a guarantee of affordability.'}</p><button className="primary" onClick={() => { changePage('Goals'); setCreateGoal(true); setGoalTarget(price); }}>Turn into savings goal <ArrowRight size={17} /></button>
         </>}
         {page === 'Goals' && <>
           <section className="card goal-banner texture-contour reveal"><div><small>BANK BALANCE LAST CHECKED</small><strong>{currency(data.balance.bank_balance)}</strong></div><div><small>RESERVED FOR GOALS</small><strong>{currency(data.balance.reserved)}</strong></div><div><small>AVAILABLE TO SPEND</small><strong>{currency(data.balance.available)}</strong></div><button className="banner-action" onClick={openBalanceDialog}>Reconcile balance <ChevronRight size={17}/></button></section>

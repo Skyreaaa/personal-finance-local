@@ -511,16 +511,45 @@ async fn reconcile(State(s):State<AppState>,Json(p):Json<BalanceUpdate>) -> ApiR
     Ok(Json(money_state(&db)?))
 }
 #[derive(Deserialize)]
-struct SimulatorQuery {price:i64,saved:Option<i64>,monthly:Option<i64>,target_months:Option<i64>}
+struct SimulatorQuery {
+    price:i64,saved:Option<i64>,monthly:Option<i64>,
+    planned_monthly:Option<i64>,target_months:Option<i64>,
+}
 fn months_needed(needed:i64,monthly:i64)->Option<i64>{
     if needed<=0 {Some(0)} else if monthly<=0 {None} else {Some((needed-1)/monthly+1)}
+}
+// Scenario contributions are hypothetical plans, never inferred affordability.
+// Avoid three identical zero-amount scenarios when actual cash flow is negative.
+fn planning_scenarios(needed:i64,monthly:i64,user_plan:bool)->Vec<Value>{
+    if needed==0{return Vec::new()}
+    if monthly==0{
+        return vec![json!({"label":"No contribution","monthly":0,"months":null})]
+    }
+    let slower=(monthly*3/4).max(1);
+    let faster=((monthly*5+3)/4).min(1_000_000_000_000);
+    let mut result=Vec::new();
+    if slower<monthly{
+        result.push(json!({"label":"Slower pace (75%)","monthly":slower,
+            "months":months_needed(needed,slower)}));
+    }
+    let label=if user_plan{"Your plan"}else{"Meet target"};
+    result.push(json!({"label":label,"monthly":monthly,
+        "months":months_needed(needed,monthly)}));
+    if faster>monthly{
+        result.push(json!({"label":"Faster pace (125%)","monthly":faster,
+            "months":months_needed(needed,faster)}));
+    }
+    result
 }
 async fn simulator(State(s):State<AppState>,Query(p):Query<SimulatorQuery>) -> ApiResult<Json<Value>> {
     if p.price<=0 || p.price>1_000_000_000_000 {return Err(invalid("Invalid purchase price"))}
     let saved=p.saved.unwrap_or(0);
     if saved<0||saved>1_000_000_000_000{return Err(invalid("Saved must be between zero and one trillion rupiah"))}
     if p.monthly.is_some_and(|x|x<0||x>1_000_000_000_000){
-        return Err(invalid("Monthly planned contribution must be between zero and one trillion rupiah"))
+        return Err(invalid("Legacy monthly plan must be between zero and one trillion rupiah"))
+    }
+    if p.planned_monthly.is_some_and(|x|x<=0||x>1_000_000_000_000){
+        return Err(invalid("Planned monthly contribution must be positive and at most one trillion rupiah"))
     }
     let horizon=p.target_months.unwrap_or(6);
     if !(1..=120).contains(&horizon){return Err(invalid("Target months must be 1 to 120"))}
@@ -528,29 +557,31 @@ async fn simulator(State(s):State<AppState>,Query(p):Query<SimulatorQuery>) -> A
     let txs=transactions(&db)?;
     let today=chrono::Local::now().date_naive();
     let current=recorded_month(&txs,&month_key(today),true);
-    let (historical,basis,history_count)=projected_capacity(&txs,today);
-    let monthly=p.monthly.unwrap_or(historical);
-    let actual_basis=if p.monthly.is_some(){"manual_contribution"}else{basis};
+    let (capacity,basis,history_count)=projected_capacity(&txs,today);
     let needed=p.price.saturating_sub(saved).max(0);
     let required=months_needed(needed,horizon).unwrap_or(0);
-    let explanation=match actual_basis{
-        "manual_contribution"=>"User-entered monthly plan; not derived from transactions.",
+    // monthly is kept as an alias for older callers, but no manual scenario
+    // is permitted to overwrite the actual estimated cash-flow capacity.
+    let user_plan=p.planned_monthly.is_some()||p.monthly.is_some();
+    let plan=p.planned_monthly.or(p.monthly).unwrap_or(required);
+    let plan_source=if user_plan{"user"}else{"target"};
+    let explanation=match basis{
         "current_month_deficit"=>"Recorded spending exceeds income this month. Capacity is zero; partial-month activity is not treated as a full-month forecast.",
         "insufficient_history"=>"Fewer than two completed months contain both recorded income and expenses. Capacity is not assumed from the unfinished current month.",
         _=>"Average net cash flow of recorded eligible transactions in two or three completed calendar months. Coverage may still be incomplete.",
     };
-    let scenarios=[
-        ("Conservative",(monthly as f64 * 0.7) as i64),
-        ("Realistic",monthly),
-        ("Optimistic",(monthly as f64*1.2) as i64),
-    ].into_iter().map(|(label,rate)|json!({"label":label,"monthly":rate,"months":months_needed(needed,rate)})).collect::<Vec<_>>();
-    Ok(Json(json!({"price":p.price,"saved":saved,"needed":needed,"monthly_capacity":monthly,
+    Ok(Json(json!({"price":p.price,"saved":saved,"needed":needed,
+      "monthly_capacity":capacity,"capacity_basis":basis,
+      "capacity_explanation":explanation,"completed_months_used":history_count,
+      "month_to_date":current,
       "target_months":horizon,"required_monthly":required,
-      "monthly_shortfall":required.saturating_sub(monthly).max(0),
-      "capacity_basis":actual_basis,"capacity_explanation":explanation,
-      "completed_months_used":history_count,"month_to_date":current,
-      "scenarios":scenarios,
-      "disclaimer":"Planning estimate only. Historical months may have missing transactions; November is not treated as a complete month. No money is moved."})))
+      "monthly_shortfall":required.saturating_sub(capacity).max(0),
+      "planned_monthly":plan,"planned_months":months_needed(needed,plan),
+      "plan_source":plan_source,
+      "plan_monthly_gap":plan.saturating_sub(capacity).max(0),
+      "plan_supported":needed==0 || (plan>0 && capacity>=plan),
+      "scenarios":planning_scenarios(needed,plan,user_plan),
+      "disclaimer":"Planning examples, not guaranteed affordability. Actual capacity comes from recorded transactions; hypothetical contributions do not change the budget. No money is moved."})))
 }
 async fn reports(State(s):State<AppState>) -> ApiResult<Json<Value>> {
     let db=lock(&s)?;let txs=transactions(&db)?;
@@ -1044,6 +1075,37 @@ mod tests {
         assert_eq!(months_needed(3_033_701,0),None);
         assert_eq!(months_needed(3_033_701,6),Some(505_617));
         assert_eq!(months_needed(0,0),Some(0));
+    }
+
+    #[test]
+    fn hypothetical_purchase_plans_are_distinct_even_if_capacity_zero(){
+        let remainder=2_400_000;
+        let required=months_needed(remainder,24).unwrap();
+        assert_eq!(required,100_000);
+        let plans=planning_scenarios(remainder,required,false);
+        assert_eq!(plans.len(),3);
+        assert_eq!(plans[0]["monthly"],75_000);
+        assert_eq!(plans[0]["months"],32);
+        assert_eq!(plans[1]["label"],"Meet target");
+        assert_eq!(plans[1]["months"],24);
+        assert_eq!(plans[2]["monthly"],125_000);
+        assert_eq!(plans[2]["months"],20);
+        assert_eq!(planning_scenarios(remainder,0,true).len(),1);
+        assert!(planning_scenarios(0,0,false).is_empty());
+    }
+    #[test]
+    fn manual_monthly_plan_changes_timing_without_changing_actual_capacity(){
+        let txs=vec![
+            sample_finance_tx("2026-11-01","income",1_760_000,"Income"),
+            sample_finance_tx("2026-11-17","expense",4_793_701,"Other"),
+        ];
+        let today=NaiveDate::from_ymd_opt(2026,11,17).unwrap();
+        let (capacity,_,_)=projected_capacity(&txs,today);
+        assert_eq!(capacity,0);
+        let scenarios=planning_scenarios(2_000_000,400_000,true);
+        assert_eq!(scenarios[1]["label"],"Your plan");
+        assert_eq!(scenarios[1]["months"],5);
+        assert_eq!(400_000i64.saturating_sub(capacity),400_000);
     }
     #[test]
     fn money_state_never_counts_same_reserved_money_twice(){let db=Connection::open_in_memory().unwrap();initialize(&db).unwrap();let s=money_state(&db).unwrap();assert_eq!(s.bank_balance,7_850_000);assert_eq!(s.reserved,1_850_000);assert_eq!(s.available,6_000_000);}

@@ -25,6 +25,8 @@ export interface Scenario { label: string; monthly: number; months: number | nul
 export interface Simulation {
   price: number; saved: number; needed: number; monthly_capacity: number;
   target_months?: number; required_monthly?: number; monthly_shortfall?: number;
+  planned_monthly?: number; planned_months?: number | null;
+  plan_monthly_gap?: number; plan_source?: 'user' | 'target'; plan_supported?: boolean;
   capacity_basis?: string; capacity_explanation?: string; completed_months_used?: number;
   month_to_date?: { income: number; expense: number };
   scenarios: Scenario[]; disclaimer: string;
