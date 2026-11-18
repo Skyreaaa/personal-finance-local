@@ -1,3 +1,32 @@
+## v6: RDN corrections, application footer, language options
+
+- The pooled brokerage cash card accepts a dated **actual RDN cash**
+  reconciliation even after dividend and reinvestment records exist.
+  The first verified snapshot is recorded separately from historical
+  contributions (never copy Rp24m capital into RDN).
+- Correcting a verified snapshot requires a reason (4–200 characters).
+  Previous and updated amount/date and reason are appended to
+  investment_pool_cash_revisions and displayed in the Investments card.
+  Existing dividend, opening shares and reinvestment entries are unchanged.
+  Same-value/same-date resubmission is idempotent.
+- After each correction, the backend replays only cash events after
+  the dated snapshot. If later recorded purchases would make RDN
+  negative, the entire correction is rolled back.
+  In the absence of a verified broker snapshot, dividend minus
+  reinvestment remains marked as unverified recorded cash.
+- SQLite v5 to v6 upgrade is additive and uses an integrity-verified
+  pre-upgrade backup. Historical capital is never automatically RDN.
+- A minimal global footer uses existing PennyGlide tokens and provides
+  local-first context. An Indonesian/English language control persists
+  in localStorage under pennyglide.language and sets document lang.
+  Navigation, major page labels and pooled-investment controls are
+  localized. Some technical diagnostics and backend messages can still
+  appear in their original language; no automatic translation is assumed.
+- Verify mobile/desktop layout, dark mode, cash editing and both language
+  variants on the user's Windows environment after pulling this branch.
+
+---
+
 ## Pooled investment model (current Investments UI)
 
 The previous per-investor transaction ledger is preserved in SQLite for

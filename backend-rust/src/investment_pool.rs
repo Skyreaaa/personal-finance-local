@@ -49,6 +49,15 @@ pub fn initialize(db:&Connection)->rusqlite::Result<()>{
         );
         -- Confirmed historical stock purchases already included in
         -- a later opening snapshot. Cash is real, extra shares are not.
+        CREATE TABLE IF NOT EXISTS investment_pool_cash_revisions(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          previous_amount INTEGER NOT NULL CHECK(previous_amount>=0),
+          previous_as_of TEXT NOT NULL,
+          corrected_amount INTEGER NOT NULL CHECK(corrected_amount>=0),
+          corrected_as_of TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          recorded_at TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS investment_pool_opening_inclusions(
           reinvestment_id INTEGER PRIMARY KEY
             REFERENCES investment_pool_reinvestments(id),
@@ -342,13 +351,25 @@ fn summary(db:&Connection)->ApiResult<Value>{
         "SELECT COUNT(*) FROM investment_trades t WHERE NOT EXISTS
          (SELECT 1 FROM investment_trade_reversals r WHERE r.trade_id=t.id)",[],
         |r|r.get(0))?;
+    let mut revisions_stmt=db.prepare(
+        "SELECT previous_amount,previous_as_of,corrected_amount,corrected_as_of,
+                reason,recorded_at FROM investment_pool_cash_revisions
+         ORDER BY id DESC LIMIT 10")?;
+    let cash_revisions=revisions_stmt.query_map([],|r|Ok(json!({
+        "previous_amount":r.get::<_,i64>(0)?,
+        "previous_as_of":r.get::<_,String>(1)?,
+        "corrected_amount":r.get::<_,i64>(2)?,
+        "corrected_as_of":r.get::<_,String>(3)?,
+        "reason":r.get::<_,String>(4)?,
+        "recorded_at":r.get::<_,String>(5)?
+    })))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let total_equity=match(market,cash_state.balance){
         (Some(m),Some(c))=>m.checked_add(c),_=>None
     };
     Ok(json!({
         "investors":ownership,"contribution_total":total,"positions":holdings,
         "total_cost_basis":basis,"market_value":market,"unrealized_pnl":pnl,
-        "cash":cash_state,"total_equity":total_equity,
+        "cash":cash_state,"cash_revisions":cash_revisions,"total_equity":total_equity,
         "dividend_cash_available":available_dividend(db)?,
         "dividends":dividend_rows,"reinvestments":reinvestments,
         "legacy_trades_unreconciled":uncategorized_events,
@@ -366,21 +387,48 @@ fn record_cash(db:&mut Connection,input:&CashInput)->ApiResult<()>{
     if !(0..=LIMIT).contains(&input.amount){return Err(invalid("Cash must be a valid whole-rupiah balance"))}
     let when=date(&input.as_of)?;
     let note=note(&input.note)?;
-    let has:Option<i64>=db.query_row(
-        "SELECT id FROM investment_pool_cash_baseline WHERE id=1",[],|r|r.get(0)).optional()?;
-    let has_events:i64=db.query_row(
-        "SELECT (SELECT COUNT(*) FROM investment_pool_dividends) +
-                (SELECT COUNT(*) FROM investment_pool_reinvestments)",[],|r|r.get(0))?;
-    if has.is_some()&&has_events>0{return Err(ApiError(StatusCode::CONFLICT,
-        "Opening brokerage cash is locked after dividends or reinvestments. Do not overwrite history.".into()))}
+    let previous:Option<(i64,String)>=db.query_row(
+        "SELECT amount,as_of FROM investment_pool_cash_baseline WHERE id=1",
+        [],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    if previous.as_ref().is_some_and(|(amount,as_of)|
+        *amount==input.amount&&as_of==&when){return Ok(())}
+    if previous.is_some()&&note.is_empty(){
+        return Err(invalid("A reason is required to correct an existing RDN balance"))
+    }
     let tx=db.transaction()?;
     tx.execute("INSERT INTO investment_pool_cash_baseline(id,amount,as_of,note,recorded_at)
                 VALUES(1,?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET
                 amount=excluded.amount,as_of=excluded.as_of,note=excluded.note,
                 recorded_at=excluded.recorded_at",
         params![input.amount,when,note,Utc::now().to_rfc3339()])?;
-    if cash(&tx)?.balance.is_some_and(|balance|balance<0){
-        return Err(invalid("Brokerage cash snapshot would make recorded later reinvestments exceed RDN cash"))
+    // Validate all cash movements after the dated snapshot, not just the
+    // end balance. Recorded receipts on/before as_of are already in snapshot.
+    let mut stmt=tx.prepare(
+        "SELECT date,flow,amount FROM (
+          SELECT paid_on AS date,0 AS flow,amount
+          FROM investment_pool_dividends WHERE paid_on>?1
+          UNION ALL
+          SELECT traded_on AS date,1 AS flow,cost AS amount
+          FROM investment_pool_reinvestments WHERE traded_on>?1
+         ) ORDER BY date,flow")?;
+    let events=stmt.query_map([&when],|r|Ok((
+        r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?
+    )))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    let mut balance=input.amount;
+    for(_,flow,amount)in events{
+        balance=(if flow==0{balance.checked_add(amount)}
+            else{balance.checked_sub(amount)})
+            .ok_or_else(||invalid("Brokerage cash overflow after reconciliation"))?;
+        if balance<0{
+            return Err(invalid("Corrected RDN balance would be negative after a recorded reinvestment"))
+        }
+    }
+    if let Some((old_amount,old_date))=previous{
+        tx.execute("INSERT INTO investment_pool_cash_revisions(
+           previous_amount,previous_as_of,corrected_amount,corrected_as_of,reason,recorded_at)
+           VALUES(?1,?2,?3,?4,?5,?6)",
+           params![old_amount,old_date,input.amount,when,note,Utc::now().to_rfc3339()])?;
     }
     tx.commit()?;Ok(())
 }
@@ -880,6 +928,70 @@ mod tests{
         let valid=ReinvestInput{included_in_opening:false,..buy};
         assert!(reinvest(&mut db,&valid).is_ok());
         assert_eq!(positions(&db).unwrap()[0].lots,11);
+    }
+
+    #[test]
+    fn cash_snapshot_can_be_corrected_after_dividends_and_reinvestments_with_audit(){
+        let mut db=fixture();
+        let dividend=DividendInput{
+            request_id:"rdn-correction-dividend-2026".into(),ticker:"BMRI".into(),
+            date:"2026-01-14".into(),amount:2_897_741,note:String::new(),
+        };
+        record_dividend(&mut db,&dividend).unwrap();
+        let buy=ReinvestInput{
+            request_id:"rdn-correction-reinvest-2026".into(),ticker:"BMRI".into(),
+            date:"2026-10-23".into(),lots:7,price:3_860,fee:4_088,
+            note:String::new(),included_in_opening:false,
+        };
+        reinvest(&mut db,&buy).unwrap();
+        assert_eq!(cash(&db).unwrap().balance,Some(191_653));
+        // Correct the initially recorded verified RDN amount after events.
+        record_cash(&mut db,&CashInput{
+            amount:210_000,as_of:"2026-11-18".into(),note:String::new(),
+        }).unwrap();
+        record_cash(&mut db,&CashInput{
+            amount:191_653,as_of:"2026-11-18".into(),
+            note:"Reconciled against brokerage statement".into(),
+        }).unwrap();
+        assert_eq!(cash(&db).unwrap().balance,Some(191_653));
+        assert_eq!(summary(&db).unwrap()["cash_revisions"][0]["previous_amount"],210_000);
+        assert_eq!(summary(&db).unwrap()["cash_revisions"][0]["corrected_amount"],191_653);
+        let rows:i64=db.query_row(
+            "SELECT COUNT(*) FROM investment_pool_cash_revisions",[],|r|r.get(0)).unwrap();
+        assert_eq!(rows,1);
+        // Duplicate update does not create another audit row.
+        record_cash(&mut db,&CashInput{
+            amount:191_653,as_of:"2026-11-18".into(),note:String::new(),
+        }).unwrap();
+        let rows:i64=db.query_row(
+            "SELECT COUNT(*) FROM investment_pool_cash_revisions",[],|r|r.get(0)).unwrap();
+        assert_eq!(rows,1);
+        // Existing cash corrections cannot silently be overwritten with no reason.
+        assert!(record_cash(&mut db,&CashInput{
+            amount:180_000,as_of:"2026-11-18".into(),note:String::new(),
+        }).is_err());
+        assert_eq!(cash(&db).unwrap().balance,Some(191_653));
+        assert_eq!(positions(&db).unwrap()[0].lots,17);
+    }
+    #[test]
+    fn cash_reconciliation_rejects_intermediate_negative_rdn(){
+        let mut db=fixture();
+        record_dividend(&mut db,&DividendInput{
+            request_id:"cash-intermediate-dividend-2026".into(),ticker:"BMRI".into(),
+            date:"2026-11-02".into(),amount:50_000,note:String::new(),
+        }).unwrap();
+        reinvest(&mut db,&ReinvestInput{
+            request_id:"cash-intermediate-buy-2026".into(),ticker:"BMRI".into(),
+            date:"2026-11-03".into(),lots:1,price:300,fee:0,
+            note:String::new(),included_in_opening:false,
+        }).unwrap();
+        // 0 RDN on Nov 2 would go negative after Nov 3 buy if dividends
+        // on Nov 2 were already included in that as-of balance.
+        assert!(record_cash(&mut db,&CashInput{
+            amount:0,as_of:"2026-11-02".into(),note:"Incorrect statement".into(),
+        }).is_err());
+        assert_eq!(cash(&db).unwrap().status,"dividend_ledger_only");
+        assert_eq!(summary(&db).unwrap()["cash_revisions"].as_array().unwrap().len(),0);
     }
     #[test]
     fn preserves_exact_ownership_weights_and_dividend_pennies(){

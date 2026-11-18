@@ -2,6 +2,7 @@ import {useCallback,useEffect,useState} from 'react';
 import {Check,RefreshCw} from 'lucide-react';
 import {api} from './api';
 import type {PooledInvestment,InvestmentMarketDataStatus} from './types';
+import {useLanguage} from './localization';
 
 const rupiah=(n:number)=>'Rp '+new Intl.NumberFormat('id-ID',{maximumFractionDigits:0}).format(n);
 const fractional=(n:number)=>'Rp '+new Intl.NumberFormat('id-ID',{maximumFractionDigits:2}).format(n);
@@ -15,6 +16,8 @@ const integer=(v:string,min:number,max=1_000_000_000_000)=>{
 const display=(v:number|null|undefined)=>v==null?'Belum tersedia':rupiah(v);
 
 export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?:()=>void}){
+  const {t,tx}=useLanguage();
+
   const [pool,setPool]=useState<PooledInvestment|null>(null);
   const [market,setMarket]=useState<InvestmentMarketDataStatus|null>(null);
   const [busy,setBusy]=useState(false),[loading,setLoading]=useState(true);
@@ -23,6 +26,7 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
   const [positionDate,setPositionDate]=useState(today),[confirm,setConfirm]=useState(false);
   const [positionKey,setPositionKey]=useState(uid);
   const [rdn,setRdn]=useState(''),[rdnDate,setRdnDate]=useState(today);
+  const [rdnReason,setRdnReason]=useState('');
   const [divTicker,setDivTicker]=useState('BMRI'),[divValue,setDivValue]=useState('');
   const [divDate,setDivDate]=useState(today),[divKey,setDivKey]=useState(uid);
   const [buyTicker,setBuyTicker]=useState('BMRI'),[buyLots,setBuyLots]=useState('');
@@ -64,6 +68,10 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
     Number.isSafeInteger(initialBasis)&&initialBasis<=1_000_000_000_000&&
     /^[A-Z0-9]{2,8}$/.test(ticker)&&confirm&&positionDate<=today();
   const cashValue=integer(rdn,0),cashSet=pool?.cash.initial!=null;
+  const rdnChanged=!cashSet||cashValue!==pool?.cash.initial||rdnDate!==pool?.cash.as_of;
+  const rdnReasonValid=rdnReason.trim().length>=4&&rdnReason.trim().length<=200;
+  const canSaveRdn=cashValue!==null&&rdnDate<=today()&&
+    (!cashSet||(rdnChanged&&rdnReasonValid));
   const divAmount=integer(divValue,1);
   const lotCount=integer(buyLots,1,100_000),unitPrice=integer(buyPrice,1,100_000_000),fee=integer(buyFee,0);
   const cost=lotCount!=null&&unitPrice!=null&&fee!=null?lotCount*100*unitPrice+fee:null;
@@ -95,32 +103,45 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
     cost<=(pool?.dividend_cash_available??0)&&cost<=accountedRdnAtTrade&&
     (!dateAfterBaseline||cost<=(pool?.cash.balance??-1));
   const dividendPostingNote=!cashAsOf
-    ? 'Dividen neto otomatis masuk kas/RDN yang tercatat pada tanggal pembayaran. Saldo ini belum diverifikasi terhadap laporan broker.'
+    ? t('Dividen neto otomatis masuk kas/RDN yang tercatat pada tanggal pembayaran. Saldo ini belum diverifikasi terhadap laporan broker.')
     : divDate<=cashAsOf
-      ? 'Dividen ini bertanggal sebelum/tepat pada snapshot RDN ('+cashAsOf+'). Hak investor dicatat, tetapi saldo kas RDN tidak ditambah lagi agar tidak terhitung dua kali.'
-      : 'Dividen setelah snapshot RDN akan menambah saldo kas sekuritas dan dibagi sesuai persentase kepemilikan.';
+      ? tx('Dividen ini sudah termasuk dalam snapshot RDN '+cashAsOf+
+          '; hak investor tetap dicatat, tetapi cash tidak ditambah dua kali.',
+          'This dividend is already included in the '+cashAsOf+
+          ' RDN snapshot; investor rights are recorded without double-counting cash.')
+      : t('Dividen setelah snapshot RDN akan menambah saldo kas sekuritas dan dibagi sesuai persentase kepemilikan.');
   const reinvestProblem=cost===null||!Number.isSafeInteger(cost)||cost<=0
-    ? 'Masukkan jumlah lot, harga per lembar, dan fee yang valid.'
+    ? t('Masukkan jumlah lot, harga per lembar, dan fee yang valid.')
     : isHistorical&&!historicalConfirmed
-      ? 'Konfirmasi bahwa pembelian ini SUDAH TERMASUK dalam '+holdingForBuy?.lots+
-        ' lot dan average buy gabungan pada posisi awal '+openingAsOf+
-        '. Lot dan cost basis tidak akan ditambahkan lagi.'
+      ? tx('Konfirmasi pembelian telah termasuk dalam '+holdingForBuy?.lots+' lot dan basis biaya awal per '+openingAsOf+'.',
+        'Confirm this purchase is already included in '+holdingForBuy?.lots+' opening lots and cost basis as of '+openingAsOf+'.')
       : buyDate<latestReinvestDate
-      ? 'Tanggal tidak boleh lebih awal dari reinvestasi terakhir ('+latestReinvestDate+').'
+      ? tx('Tanggal tidak boleh lebih awal dari reinvestasi terakhir ('+latestReinvestDate+').',
+        'Date cannot be earlier than the last reinvestment ('+latestReinvestDate+').')
       : cost>eligibleByTrade
-        ? 'Dividen yang sudah diterima sampai '+buyDate+' belum cukup. Kekurangan: '+rupiah(cost-eligibleByTrade)+'.'
+        ? tx('Dividen sampai '+buyDate+' tidak cukup. Kekurangan: '+rupiah(cost-eligibleByTrade)+'.',
+          'Dividends received by '+buyDate+' are insufficient. Shortfall: '+rupiah(cost-eligibleByTrade)+'.')
         : cost>(pool?.dividend_cash_available??0)
-          ? 'Dividen tersisa setelah seluruh reinvestasi masih kurang: '+rupiah(cost-(pool?.dividend_cash_available??0))+'.'
+          ? tx('Dividen tersisa belum cukup. Kekurangan: '+rupiah(cost-(pool?.dividend_cash_available??0))+'.',
+            'Remaining dividend cash is insufficient. Shortfall: '+rupiah(cost-(pool?.dividend_cash_available??0))+'.')
           : cost>accountedRdnAtTrade
-            ? 'Kas RDN yang tercatat pada tanggal transaksi belum cukup. Kekurangan: '+rupiah(cost-accountedRdnAtTrade)+'.'
+            ? tx('Kas RDN pada tanggal transaksi belum cukup. Kekurangan: '+rupiah(cost-accountedRdnAtTrade)+'.',
+              'Recorded RDN cash at trade date is insufficient. Shortfall: '+rupiah(cost-accountedRdnAtTrade)+'.')
             : dateAfterBaseline&&cost>(pool?.cash.balance??-1)
-              ? 'Saldo RDN terverifikasi saat ini belum cukup. Kekurangan: '+rupiah(cost-(pool?.cash.balance??0))+'.'
+              ? tx('Saldo RDN saat ini belum cukup. Kekurangan: '+rupiah(cost-(pool?.cash.balance??0))+'.',
+                'Current reconciled RDN cash is insufficient. Shortfall: '+rupiah(cost-(pool?.cash.balance??0))+'.')
               : null;
   const cashSource=pool?.cash.status==='reconciled_baseline'
-    ? 'Berdasarkan saldo broker yang direkonsiliasi'
+    ? t('Berdasarkan saldo broker yang direkonsiliasi')
     : pool?.cash.status==='dividend_ledger_only'
-      ? 'Kas dari dividen dan reinvestasi tercatat · belum diverifikasi ke broker'
-      : 'Belum ada kas masuk yang tercatat atau saldo broker yang diverifikasi';
+      ? t('Kas dari dividen dan reinvestasi tercatat · belum diverifikasi ke broker')
+      : t('Belum ada kas masuk yang tercatat atau saldo broker yang diverifikasi');
+  useEffect(()=>{
+    if(pool?.cash.initial!=null){
+      setRdn(String(pool.cash.initial));
+      setRdnDate(pool.cash.as_of??today());
+    }
+  },[pool?.cash.initial,pool?.cash.as_of]);
   useEffect(()=>{
     if(pool?.positions.length){
       const symbols=pool.positions.map(h=>h.ticker);
@@ -130,66 +151,66 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
     }
   },[pool]);
 
-  return <section className="pooled" aria-label="Investasi bersama">
+  return <section className="pooled" aria-label={t('Investasi bersama')}>
     <div className="pooled-header">
-      <div><div className="kicker">INVESTMENTS · PORTOFOLIO GABUNGAN</div><h2>Investasi bersama</h2>
-        <p>Modal kontribusi menentukan persentase. Total lot dan average buy adalah milik portofolio gabungan, bukan per investor.</p>
+      <div><div className="kicker">{t("INVESTMENTS · PORTOFOLIO GABUNGAN")}</div><h2>{t("Investasi bersama")}</h2>
+        <p>{t("Modal kontribusi menentukan persentase. Total lot dan average buy adalah milik portofolio gabungan, bukan per investor.")}</p>
       </div>
       <button type="button" className="secondary" disabled={busy||loading}
-        onClick={()=>void save(()=>refresh(),'Data diperbarui.')}><RefreshCw size={15}/> Refresh</button>
+        onClick={()=>void save(()=>refresh(),'Data diperbarui.')}><RefreshCw size={15}/> {t("Refresh")}</button>
     </div>
-    {loading&&<p role="status">Memuat posisi investasi…</p>}
+    {loading&&<p role="status">{t("Memuat posisi investasi…")}</p>}
     {error&&<p className="gmail-error" role="alert">{error}</p>}
     {message&&<p className="investment-saved" role="status">{message}</p>}
     {pool&&<>
       <div className="pooled-stats">
-        <article className="card"><small>Kontribusi modal historis</small><strong>{rupiah(contributions)}</strong><p>Dasar persentase, bukan cash</p></article>
-        <article className="card"><small>Cost basis seluruh saham</small><strong>{rupiah(pool.total_cost_basis)}</strong></article>
-        <article className="card"><small>Unrealized profit/loss</small><strong>{display(pool.unrealized_pnl)}</strong><p>Close terakhir − average buy</p></article>
-        <article className="card"><small>Cash / RDN tercatat</small><strong>{display(pool.cash.balance)}</strong><p>{cashSource}</p></article>
+        <article className="card"><small>{t("Kontribusi modal historis")}</small><strong>{rupiah(contributions)}</strong><p>{t("Dasar persentase, bukan cash")}</p></article>
+        <article className="card"><small>{t("Cost basis seluruh saham")}</small><strong>{rupiah(pool.total_cost_basis)}</strong></article>
+        <article className="card"><small>{t("Unrealized profit/loss")}</small><strong>{display(pool.unrealized_pnl)}</strong><p>{t("Close terakhir − average buy")}</p></article>
+        <article className="card"><small>{t("Cash / RDN tercatat")}</small><strong>{display(pool.cash.balance)}</strong><p>{cashSource}</p></article>
       </div>
       <section className="card investment-ledger-card pooled-data-card">
-        <h3>Kepemilikan berdasarkan kontribusi</h3>
-        <p>Hak ekonomi dan hasil investasi dibagi otomatis sesuai persentase, bukan lot pembelian historis.</p>
+        <h3>{t("Kepemilikan berdasarkan kontribusi")}</h3>
+        <p>{t("Hak ekonomi dan hasil investasi dibagi otomatis sesuai persentase, bukan lot pembelian historis.")}</p>
         <div className="investment-table-wrap"><table className="investment-table pooled-responsive-table">
-          <thead><tr><th scope="col">Investor</th><th scope="col">Modal kontribusi</th><th scope="col">Kepemilikan</th>
-            <th scope="col">Bagian unrealized P/L</th><th scope="col">Dividen (akumulasi)</th><th scope="col">Estimasi hak portofolio</th></tr></thead>
+          <thead><tr><th scope="col">{t("Investor")}</th><th scope="col">{t("Modal kontribusi")}</th><th scope="col">{t("Kepemilikan")}</th>
+            <th scope="col">{t("Bagian unrealized P/L")}</th><th scope="col">{t("Dividen (akumulasi)")}</th><th scope="col">{t("Estimasi hak portofolio")}</th></tr></thead>
           <tbody>{pool.investors.map(person=><tr key={person.id}>
-            <td data-label="Investor"><strong>{person.name}</strong></td>
-            <td data-label="Modal kontribusi">{rupiah(person.contribution)}</td>
-            <td data-label="Kepemilikan"><strong>{contributions>0?percent(person.ownership_percent):'—'}</strong></td>
-            <td data-label="Bagian unrealized P/L">{display(person.unrealized_pnl)}</td>
-            <td data-label="Dividen akumulasi">{rupiah(person.dividends_received)}</td>
-            <td data-label="Estimasi hak portofolio">{display(person.estimated_equity)}</td>
+            <td data-label={t('Investor')}><strong>{person.name}</strong></td>
+            <td data-label={t('Modal kontribusi')}>{rupiah(person.contribution)}</td>
+            <td data-label={t('Kepemilikan')}><strong>{contributions>0?percent(person.ownership_percent):'—'}</strong></td>
+            <td data-label={t('Bagian unrealized P/L')}>{display(person.unrealized_pnl)}</td>
+            <td data-label={t('Dividen akumulasi')}>{rupiah(person.dividends_received)}</td>
+            <td data-label={t('Estimasi hak portofolio')}>{display(person.estimated_equity)}</td>
           </tr>)}</tbody></table></div>
-        {contributions===0&&<p className="investment-price-warning">Kontribusi modal belum tercatat; persentase tidak dapat dihitung.</p>}
-        <small>Persentase internal berdasarkan modal; tidak menyatakan kepemilikan saham secara hukum di rekening sekuritas.</small>
+        {contributions===0&&<p className="investment-price-warning">{t("Kontribusi modal belum tercatat; persentase tidak dapat dihitung.")}</p>}
+        <small>{t("Persentase internal berdasarkan modal; tidak menyatakan kepemilikan saham secara hukum di rekening sekuritas.")}</small>
       </section>
       <section className="card investment-ledger-card pooled-data-card">
-        <h3>Aset gabungan</h3>
+        <h3>{t("Aset gabungan")}</h3>
         <div className="investment-table-wrap"><table className="investment-table pooled-responsive-table">
-          <thead><tr><th scope="col">Ticker</th><th scope="col">Total lot</th><th scope="col">Average buy</th><th scope="col">Cost basis</th>
-            <th scope="col">Close terakhir</th><th scope="col">Nilai pasar</th><th scope="col">Unrealized P/L</th><th scope="col">Tanggal / sumber</th></tr></thead>
+          <thead><tr><th scope="col">{t("Ticker")}</th><th scope="col">{t("Total lot")}</th><th scope="col">{t("Average buy")}</th><th scope="col">{t("Cost basis")}</th>
+            <th scope="col">{t("Close terakhir")}</th><th scope="col">{t("Nilai pasar")}</th><th scope="col">{t("Unrealized P/L")}</th><th scope="col">{t("Tanggal / sumber")}</th></tr></thead>
           <tbody>{holdings.map(item=><tr key={item.ticker}>
-            <td data-label="Ticker"><strong>{item.ticker}</strong></td>
-            <td data-label="Total lot">{item.lots}</td>
-            <td data-label="Average buy">{fractional(item.average_buy)}</td>
-            <td data-label="Cost basis">{rupiah(item.cost_basis)}</td>
-            <td data-label="Close terakhir">{display(item.close)}</td>
-            <td data-label="Nilai pasar">{display(item.market_value)}</td>
-            <td data-label="Unrealized P/L">{display(item.unrealized_pnl)}</td>
-            <td data-label="Tanggal / sumber">{item.close_as_of??'Belum ada'} · {item.price_source??'Tidak tersedia'}</td>
+            <td data-label={t('Ticker')}><strong>{item.ticker}</strong></td>
+            <td data-label={t('Total lot')}>{item.lots}</td>
+            <td data-label={t('Average buy')}>{fractional(item.average_buy)}</td>
+            <td data-label={t('Cost basis')}>{rupiah(item.cost_basis)}</td>
+            <td data-label={t('Close terakhir')}>{display(item.close)}</td>
+            <td data-label={t('Nilai pasar')}>{display(item.market_value)}</td>
+            <td data-label={t('Unrealized P/L')}>{display(item.unrealized_pnl)}</td>
+            <td data-label={t('Tanggal / sumber')}>{item.close_as_of??'Belum ada'} · {item.price_source??'Tidak tersedia'}</td>
           </tr>)}</tbody></table></div>
-        {!holdings.length&&<p>Belum ada posisi gabungan. Rekam total lot dan average buy di bawah tanpa histori pembelian.</p>}
+        {!holdings.length&&<p>{t("Belum ada posisi gabungan. Rekam total lot dan average buy di bawah tanpa histori pembelian.")}</p>}
       </section>
       <section className="card investment-ledger-card">
-        <h3>Harga penutupan terakhir (EOD)</h3>
-        <p>API key saja belum cukup. Backend harus mengenali key, izin penyedia, dan ticker yang sudah tercatat.</p>
+        <h3>{t("Harga penutupan terakhir (EOD)")}</h3>
+        <p>{t("API key saja belum cukup. Backend harus mengenali key, izin penyedia, dan ticker yang sudah tercatat.")}</p>
         <div className="pooled-status">
-          <span>Key: <strong>{market?.key_configured?'terdeteksi':'tidak terdeteksi'}</strong></span>
-          <span>Entitlement: <strong>{market?.licensed_vendor_entitlement_confirmed?'terkonfirmasi':'belum terkonfirmasi'}</strong></span>
-          <span>Mode: <strong>{market?.refresh_mode??'—'}</strong></span>
-          <span>Ticker: <strong>{market?.total_held_symbols??0}</strong></span>
+          <span>{t("Key:")} <strong>{market?.key_configured?'terdeteksi':'tidak terdeteksi'}</strong></span>
+          <span>{t("Entitlement:")} <strong>{market?.licensed_vendor_entitlement_confirmed?'terkonfirmasi':'belum terkonfirmasi'}</strong></span>
+          <span>{t("Mode:")} <strong>{market?.refresh_mode??'—'}</strong></span>
+          <span>{t("Ticker:")} <strong>{market?.total_held_symbols??0}</strong></span>
         </div>
         {market?.symbols.map(item=><p key={item.ticker} className="investment-form-note">
           <strong>{item.ticker}</strong> · {item.quote_as_of??'belum ada close'} · {item.source??'tanpa sumber'}
@@ -203,15 +224,15 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
           e.preventDefault();const n=integer(quotePrice,1,100_000_000);if(n===null)return;
           void save(()=>api.investmentQuote({ticker:quoteTicker,
             price:n,as_of:quoteDate}),
-            'Harga manual disimpan.',()=>setQuotePrice(''));
+            t('Harga manual disimpan.'),()=>setQuotePrice(''));
         }}>
-          <label>Ticker<input required maxLength={8} value={quoteTicker}
+          <label>{t("Ticker")}<input required maxLength={8} value={quoteTicker}
             onChange={e=>setQuoteTicker(e.target.value.toUpperCase())}/></label>
-          <label>Close manual / lembar (Rp)<input required type="number" min="1"
+          <label>{t("Close manual / lembar (Rp)")}<input required type="number" min="1"
             value={quotePrice} onChange={e=>setQuotePrice(e.target.value)}/></label>
-          <label>Tanggal close<input required type="date" max={today()} value={quoteDate}
+          <label>{t("Tanggal close")}<input required type="date" max={today()} value={quoteDate}
             onChange={e=>setQuoteDate(e.target.value)}/></label>
-          <button type="submit" className="secondary" disabled={busy||integer(quotePrice,1,100_000_000)===null}>Simpan close</button>
+          <button type="submit" className="secondary" disabled={busy||integer(quotePrice,1,100_000_000)===null}>{t("Simpan close")}</button>
         </form>
       </section>
       <div className="pooled-forms">
@@ -220,64 +241,94 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
           void save(()=>api.investmentOpeningPosition({request_id:positionKey,
             ticker,date:positionDate,lots:count!,average_buy:average,
             note:'Posisi lama portofolio gabungan',allocations:[]}),
-            'Posisi gabungan dicatat tanpa pembelian fiktif.',()=>{
+            t('Posisi gabungan dicatat tanpa pembelian fiktif.'),()=>{
               setPositionKey(uid());setLots('');setAverage('');setConfirm(false);
             });
         }}>
-          <div className="kicker">01 · SAHAM AWAL</div><h3>Posisi yang sudah dimiliki</h3>
-          <p>Cukup total lot dan average buy gabungan. Tidak perlu pembagian lot investor atau histori BUY.</p>
+          <div className="kicker">{t("01 · SAHAM AWAL")}</div><h3>{t("Posisi yang sudah dimiliki")}</h3>
+          <p>{t("Cukup total lot dan average buy gabungan. Tidak perlu pembagian lot investor atau histori BUY.")}</p>
           <div className="pooled-fields">
-            <label>Ticker<input required maxLength={8} value={ticker} onChange={e=>setTicker(e.target.value.toUpperCase())}/></label>
-            <label>Total lot<input required type="number" step="1" min="1" value={lots} onChange={e=>setLots(e.target.value)}/></label>
-            <label>Average buy (Rp/lembar)<input required type="text" inputMode="decimal" placeholder="4321.25"
+            <label>{t("Ticker")}<input required maxLength={8} value={ticker} onChange={e=>setTicker(e.target.value.toUpperCase())}/></label>
+            <label>{t("Total lot")}<input required type="number" step="1" min="1" value={lots} onChange={e=>setLots(e.target.value)}/></label>
+            <label>{t("Average buy (Rp/lembar)")}<input required type="text" inputMode="decimal" placeholder="4321.25"
               value={average} onChange={e=>setAverage(e.target.value)}/></label>
-            <label>Tanggal posisi<input required type="date" max={today()} value={positionDate} onChange={e=>setPositionDate(e.target.value)}/></label>
+            <label>{t("Tanggal posisi")}<input required type="date" max={today()} value={positionDate} onChange={e=>setPositionDate(e.target.value)}/></label>
           </div>
-          <p>Cost basis: <strong>{initialBasis?rupiah(initialBasis):'—'}</strong></p>
+          <p>{t('Cost basis')}: <strong>{initialBasis?rupiah(initialBasis):'—'}</strong></p>
           <label className="pooled-confirm"><input type="checkbox" checked={confirm} onChange={e=>setConfirm(e.target.checked)}/>
-            Saya sudah memverifikasi total lot dan average buy gabungan.</label>
-          <button type="submit" className="primary" disabled={busy||!canOpen}><Check size={15}/> Simpan posisi</button>
+            {t('Saya sudah memverifikasi total lot dan average buy gabungan.')}</label>
+          <button type="submit" className="primary" disabled={busy||!canOpen}><Check size={15}/> {t("Simpan posisi")}</button>
         </form>
         <form className="card investment-ledger-card" onSubmit={e=>{
-          e.preventDefault();if(cashValue===null)return;
-          void save(()=>api.investmentPoolCash(cashValue,rdnDate),'Saldo RDN aktual disimpan.',()=>setRdn(''));
+          e.preventDefault();if(!canSaveRdn)return;
+          void save(()=>api.investmentPoolCash(cashValue!,rdnDate,rdnReason.trim()),
+            t(cashSet?'Koreksi saldo RDN tercatat dan disimpan dalam riwayat.':'Saldo RDN aktual disimpan.'),
+            ()=>setRdnReason(''));
         }}>
-          <div className="kicker">02 · CASH RDN</div><h3>Sisa kas di sekuritas</h3>
-          <p>Dividen otomatis masuk kas/RDN yang tercatat. Gunakan form ini hanya untuk mencocokkan saldo aktual dari laporan broker pada tanggal tertentu. Kontribusi investor tidak dihitung sebagai cash.</p>
+          <div className="kicker">{t("02 · CASH RDN")}</div>
+          <h3>{t("Sisa kas di sekuritas")}</h3>
+          <p>{tx('Masukkan saldo kas aktual dari laporan sekuritas pada tanggal yang dipilih. Dividen dan reinvestasi setelah tanggal itu dihitung otomatis; kontribusi modal dan transaksi sebelumnya tidak digandakan.',
+            'Enter actual brokerage cash from a statement on the chosen date. Later dividends and reinvestments are applied automatically; earlier transactions and capital contributions are not counted twice.')}</p>
           <div className="pooled-fields">
-            <label>Kas aktual (Rp)<input required type="number" step="1" min="0" value={rdn} onChange={e=>setRdn(e.target.value)}/></label>
-            <label>Tanggal saldo<input required type="date" max={today()} value={rdnDate} onChange={e=>setRdnDate(e.target.value)}/></label>
+            <label>{t('Kas aktual pada tanggal ini (Rp)')}
+              <input required type="number" step="1" min="0" value={rdn}
+                onChange={e=>setRdn(e.target.value)}/>
+            </label>
+            <label>{t('Tanggal saldo')}
+              <input required type="date" max={today()} value={rdnDate}
+                onChange={e=>setRdnDate(e.target.value)}/>
+            </label>
+            {cashSet&&<label className="pooled-span-all">
+              {t('Alasan koreksi saldo (wajib)')}
+              <input required={rdnChanged} maxLength={200} value={rdnReason}
+                placeholder={t('Sesuai laporan saldo RDN sekuritas')}
+                onChange={e=>setRdnReason(e.target.value)}/>
+            </label>}
           </div>
-          <p>Saldo tercatat: <strong>{display(pool.cash.balance)}</strong> · {cashSource}</p>
-          <button type="submit" className="primary" disabled={busy||cashValue===null||
-            (cashSet&&(pool.dividends.length>0||pool.reinvestments.length>0))}>
-            {cashSet?'Perbaiki baseline':'Simpan cash RDN'}</button>
-          {cashSet&&(pool.dividends.length>0||pool.reinvestments.length>0)&&
-            <p className="investment-form-note">Saldo awal terkunci setelah ada transaksi baru untuk melindungi histori.</p>}
+          <p>{t("Saldo tercatat saat ini:")} <strong>{display(pool.cash.balance)}</strong>
+            {' · '}{cashSource}</p>
+          {cashSet&&<p className="investment-form-note">
+            {tx('Snapshot aktif: ','Active snapshot: ')}{pool.cash.as_of} · {rupiah(pool.cash.initial!)}.
+            {' '}{t('Mengubah nominal atau tanggal membuat catatan koreksi, tanpa menghapus dividen dan reinvestasi.')}
+          </p>}
+          {!cashSet&&<p className="investment-form-note" role="status">
+            {t('Angka kas dari dividen hanya hasil pencatatan, belum dikonfirmasi dari broker.')}
+          </p>}
+          <button type="submit" className="primary" disabled={busy||!canSaveRdn}>
+            {t(cashSet?'Perbarui saldo RDN':'Simpan cash RDN')}
+          </button>
+          {pool.cash_revisions.length>0&&<details className="pooled-cash-audit">
+            <summary>{t('Riwayat koreksi saldo')} ({pool.cash_revisions.length} {tx('terbaru','recent')})</summary>
+            {pool.cash_revisions.map((item,index)=><div className="pooled-cash-audit-row" key={item.recorded_at+'-'+index}>
+              <strong>{rupiah(item.previous_amount)} → {rupiah(item.corrected_amount)}</strong>
+              <span>{item.previous_as_of} → {item.corrected_as_of}</span>
+              <small>{item.reason}</small>
+            </div>)}
+          </details>}
         </form>
         <form className="card investment-ledger-card" onSubmit={e=>{
           e.preventDefault();if(divAmount===null)return;
           void save(()=>api.investmentPoolDividend({
             request_id:divKey,ticker:divTicker,date:divDate,amount:divAmount,note:'',
-          }),'Dividen neto dibagi sesuai persentase.',()=>{setDivKey(uid());setDivValue('');});
+          }),t('Dividen neto dibagi sesuai persentase.'),()=>{setDivKey(uid());setDivValue('');});
         }}>
-          <div className="kicker">03 · DIVIDEN</div><h3>Dividen diterima</h3>
-          <p>Dividen neto otomatis menambah cash/RDN pada tanggal diterima, dan haknya dibagikan sesuai persentase modal investor.</p>
+          <div className="kicker">{t("03 · DIVIDEN")}</div><h3>{t("Dividen diterima")}</h3>
+          <p>{t("Dividen neto otomatis menambah cash/RDN pada tanggal diterima, dan haknya dibagikan sesuai persentase modal investor.")}</p>
           <div className="pooled-fields">
-            <label>Ticker<select value={divTicker} onChange={e=>setDivTicker(e.target.value)}>
+            <label>{t("Ticker")}<select value={divTicker} onChange={e=>setDivTicker(e.target.value)}>
               {!holdings.length&&<option value="BMRI">BMRI</option>}
               {holdings.map(h=><option key={h.ticker} value={h.ticker}>{h.ticker}</option>)}
             </select></label>
-            <label>Dividen neto (Rp)<input required type="number" step="1" min="1"
+            <label>{t("Dividen neto (Rp)")}<input required type="number" step="1" min="1"
               value={divValue} onChange={e=>setDivValue(e.target.value)}/></label>
-            <label>Tanggal pembayaran<input required type="date" max={today()} value={divDate}
+            <label>{t("Tanggal pembayaran")}<input required type="date" max={today()} value={divDate}
               onChange={e=>setDivDate(e.target.value)}/></label>
           </div>
           <p className="investment-form-note" role="status">{dividendPostingNote}</p>
           {contributions<=0&&<p className="investment-price-warning" role="alert">
             Kontribusi investor belum tercatat, pembagian dividen belum dapat dihitung.</p>}
           <button type="submit" className="primary" disabled={busy||
-            divAmount===null||contributions<=0||!hasTicker(divTicker)}>Simpan dividen</button>
+            divAmount===null||contributions<=0||!hasTicker(divTicker)}>{t("Simpan dividen")}</button>
         </form>
         <form className="card investment-ledger-card" onSubmit={e=>{
           e.preventDefault();if(!reinvestReady)return;
@@ -286,28 +337,28 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
             included_in_opening:isHistorical&&historicalConfirmed,
             note:isHistorical?'Reinvestasi historis sudah dalam posisi awal':'Reinvestasi dividen gabungan'}),
             isHistorical?
-              'Reinvestasi historis dicatat sebagai penggunaan dividen; total lot dan cost basis tetap.':
-              'Reinvestasi baru menambah total lot dan memperbarui average buy.',()=>{
+              t('Reinvestasi historis dicatat sebagai penggunaan dividen; total lot dan cost basis tetap.'):
+              t('Reinvestasi baru menambah total lot dan memperbarui average buy.'),()=>{
               setBuyKey(uid());setBuyLots('');setBuyPrice('');setBuyFee('0');
               setHistoricalConfirmed(false);
             });
         }}>
-          <div className="kicker">04 · REINVEST</div><h3>Putar dividen menjadi saham</h3>
-          <p>Catat pembelian dari dividen untuk portofolio gabungan. Jika pembelian sudah termasuk posisi awal, jangan menambah ulang lot dan average buy.</p>
+          <div className="kicker">{t("04 · REINVEST")}</div><h3>{t("Putar dividen menjadi saham")}</h3>
+          <p>{t("Catat pembelian dari dividen untuk portofolio gabungan. Jika pembelian sudah termasuk posisi awal, jangan menambah ulang lot dan average buy.")}</p>
           <div className="pooled-fields">
-            <label>Ticker<select value={buyTicker} onChange={e=>setBuyTicker(e.target.value)}>
+            <label>{t("Ticker")}<select value={buyTicker} onChange={e=>setBuyTicker(e.target.value)}>
               {!holdings.length&&<option value="BMRI">BMRI</option>}
               {holdings.map(h=><option key={h.ticker} value={h.ticker}>{h.ticker}</option>)}
             </select></label>
             <label>{isHistorical?'Lot pembelian historis':'Lot tambahan'}<input required type="number" min="1" step="1" value={buyLots} onChange={e=>setBuyLots(e.target.value)}/></label>
-            <label>Harga per lembar (Rp)<input required type="number" min="1" step="1"
+            <label>{t("Harga per lembar (Rp)")}<input required type="number" min="1" step="1"
               value={buyPrice} onChange={e=>setBuyPrice(e.target.value)}/></label>
-            <label>Fee total (Rp)<input required type="number" min="0" step="1" value={buyFee} onChange={e=>setBuyFee(e.target.value)}/></label>
-            <label>Tanggal<input required type="date" max={today()} value={buyDate} onChange={e=>setBuyDate(e.target.value)}/></label>
+            <label>{t("Fee total (Rp)")}<input required type="number" min="0" step="1" value={buyFee} onChange={e=>setBuyFee(e.target.value)}/></label>
+            <label>{t("Tanggal")}<input required type="date" max={today()} value={buyDate} onChange={e=>setBuyDate(e.target.value)}/></label>
           </div>
-          <p>Total dividen masuk: <strong>{rupiah(historicalDividendTotal)}</strong>.
-            Dana dividen tersedia sampai {buyDate}: <strong>{rupiah(eligibleByTrade)}</strong>.
-            Biaya pembelian: <strong>{cost===null?'—':rupiah(cost)}</strong>.</p>
+          <p>{tx('Total dividen masuk:','Total dividends recorded:')} <strong>{rupiah(historicalDividendTotal)}</strong>.
+            {' '}{tx('Dividen tersedia sampai','Dividend cash available by')} {buyDate}: <strong>{rupiah(eligibleByTrade)}</strong>.
+            {' '}{tx('Biaya pembelian:','Purchase cost:')} <strong>{cost===null?'—':rupiah(cost)}</strong>.</p>
           {isHistorical&&<label className="pooled-confirm">
             <input type="checkbox" checked={historicalConfirmed}
               onChange={e=>setHistoricalConfirmed(e.target.checked)}/>
@@ -326,11 +377,11 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
             Reinvestasi memakai kas dari dividen tercatat; saldo aktual tetap perlu dicocokkan ke broker.</p>}
           {reinvestProblem&&<p className="investment-price-warning" role="status">
             {reinvestProblem}</p>}
-          <button type="submit" className="primary" disabled={busy||!reinvestReady||!hasTicker(buyTicker)}>Catat reinvestasi</button>
+          <button type="submit" className="primary" disabled={busy||!reinvestReady||!hasTicker(buyTicker)}>{t("Catat reinvestasi")}</button>
         </form>
       </div>
       <section className="card investment-ledger-card">
-        <h3>Riwayat dividen dan reinvestasi</h3>
+        <h3>{t("Riwayat dividen dan reinvestasi")}</h3>
         {pool.dividends.map(d=><div className="pooled-event" key={'d'+d.id}>
           <strong>Dividen {d.ticker}</strong>
           <span>{d.date} · +{rupiah(d.amount)} neto</span>
@@ -341,7 +392,7 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
           <span>{b.date} · {b.lots} lot {b.ticker} · {rupiah(b.cost)} termasuk fee
             {b.included_in_opening?' · Tidak menambah lot/basis lagi':''}</span>
         </p>)}
-        {!pool.dividends.length&&!pool.reinvestments.length&&<p>Belum ada dividen atau reinvestasi baru.</p>}
+        {!pool.dividends.length&&!pool.reinvestments.length&&<p>{t("Belum ada dividen atau reinvestasi baru.")}</p>}
       </section>
       {pool.legacy_trades_unreconciled>0&&<p className="investment-price-warning" role="status">
         Ada {pool.legacy_trades_unreconciled} transaksi saham dari ledger lama yang belum direkonsiliasi.

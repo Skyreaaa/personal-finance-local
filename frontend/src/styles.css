@@ -728,3 +728,122 @@
     grid-column: 1;
   }
 }
+
+
+/* Cash RDN, locale control and product footer — existing PennyGlide tokens. */
+.app-main{
+  display:flex;
+  flex-direction:column;
+  min-height:100vh;
+}
+.app-main > main{flex:1 0 auto;min-width:0}
+.language-switch{
+  display:inline-flex;
+  align-items:center;
+  flex-direction:row;
+  gap:8px;
+  font-size:11px;
+  font-weight:750;
+  color:var(--muted);
+  border:1px solid var(--subtle);
+  background:var(--surface);
+  border-radius:10px;
+  padding:5px 8px 5px 10px;
+  white-space:nowrap;
+}
+.language-switch select{
+  appearance:auto;
+  min-width:53px;
+  border:0;
+  padding:4px 1px;
+  font:inherit;
+  color:var(--ink);
+  background:transparent;
+  cursor:pointer;
+}
+.language-switch:focus-within{
+  outline:2px solid var(--blue);
+  outline-offset:2px;
+}
+.app-footer{
+  display:flex;
+  flex-wrap:wrap;
+  justify-content:space-between;
+  align-items:center;
+  gap:10px 26px;
+  margin-top:auto;
+  padding:22px 40px 26px;
+  border-top:1px solid var(--subtle);
+  color:var(--muted);
+  background:var(--surface);
+  font-size:11px;
+  line-height:1.55;
+}
+.app-footer-brand{
+  display:flex;
+  align-items:baseline;
+  flex-wrap:wrap;
+  gap:12px;
+}
+.app-footer-brand strong{
+  color:var(--ink);
+  font-size:15px;
+  font-weight:850;
+  letter-spacing:-.45px;
+}
+.app-footer-brand span{font-weight:600}
+.app-footer p{margin:0;max-width:40ch}
+.app-footer-meta{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:8px;
+  font-size:10px;
+}
+.pooled-fields .pooled-span-all{grid-column:1/-1}
+.pooled-cash-audit{
+  border-top:1px solid var(--subtle);
+  padding-top:14px;
+  margin-top:17px;
+}
+.pooled-cash-audit summary{
+  cursor:pointer;
+  font-size:12px;
+  color:var(--ink);
+  font-weight:750;
+  padding:4px 0;
+}
+.pooled-cash-audit summary:focus-visible{
+  outline:2px solid var(--blue);
+  outline-offset:3px;
+}
+.pooled-cash-audit-row{
+  padding:11px 0;
+  display:grid;
+  grid-template-columns:minmax(0,1fr) auto;
+  gap:5px 12px;
+  font-size:11px;
+  border-bottom:1px solid var(--subtle);
+}
+.pooled-cash-audit-row strong{color:var(--ink)}
+.pooled-cash-audit-row small{grid-column:1/-1;color:var(--muted);overflow-wrap:anywhere}
+@media(max-width:1050px){
+  .app-footer{padding-inline:25px}
+  .app-footer p{flex-basis:100%}
+}
+@media(max-width:780px){
+  .app-main{min-height:100svh}
+  .app-footer{
+    padding:18px 18px 105px;
+    gap:8px;
+    align-items:flex-start;
+    flex-direction:column;
+  }
+  .app-footer-meta{gap:6px}
+  .language-switch{padding:4px 5px;gap:5px}
+  .language-switch > span{display:none}
+  .language-switch select{min-width:48px;max-width:56px}
+}
+@media(max-width:410px){
+  .pooled-cash-audit-row{grid-template-columns:1fr}
+}
