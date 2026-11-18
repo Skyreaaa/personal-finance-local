@@ -1,4 +1,4 @@
-import type { Dashboard, GmailCandidate, GmailStatus, GmailSyncSummary, Goal, MoneyState, Report, Simulation, Transaction, InvestmentBrokerAccount, InvestmentBrokerCatalogue, InvestmentLedger, InvestmentMarketDataStatus, EodRefreshResult, InvestmentModulePreference } from './types';
+import type { Dashboard, GmailCandidate, GmailStatus, GmailSyncSummary, Goal, MoneyState, Report, Simulation, Transaction, InvestmentBrokerAccount, InvestmentBrokerCatalogue, InvestmentLedger, PooledInvestment, InvestmentMarketDataStatus, EodRefreshResult, InvestmentModulePreference } from './types';
 
 export async function request<T>(endpoint: string, init?: RequestInit): Promise<T> {
   let response: Response;
@@ -21,7 +21,31 @@ export const api = {
   setInvestmentModule: (enabled:boolean) =>
     request<InvestmentModulePreference>('/features/investments',{
       method:'POST',body:JSON.stringify({enabled})}),
+  investmentPool: () => request<PooledInvestment>('/investments/pool'),
+  investmentPoolCash: (amount:number,as_of:string,note='') =>
+    request<{ok:boolean}>('/investments/pool/cash',{
+      method:'POST',body:JSON.stringify({amount,as_of,note})}),
+  investmentPoolDividend: (payload:{request_id:string;ticker:string;date:string;amount:number;note:string}) =>
+    request<{id:number;ok:boolean}>('/investments/pool/dividends',{
+      method:'POST',body:JSON.stringify(payload)}),
+  investmentPoolReinvest: (payload:{request_id:string;ticker:string;date:string;lots:number;price:number;fee:number;note:string;included_in_opening:boolean}) =>
+    request<{id:number;ok:boolean}>('/investments/pool/reinvestments',{
+      method:'POST',body:JSON.stringify(payload)}),
   investmentLedger: () => request<InvestmentLedger>('/investments/ledger'),
+  investmentOpeningPosition: (payload:{request_id:string;ticker:string;date:string;
+    lots:number;average_buy:string;note:string;allocations:{participant_id:number;lots:number}[]}) =>
+    request<{id:number;ok:boolean}>('/investments/opening/positions',{
+      method:'POST',body:JSON.stringify(payload)}),
+  investmentOpeningCash: (payload:{request_id:string;participant_id:number;
+    date:string;amount:number;note:string}) =>
+    request<{id:number;ok:boolean}>('/investments/opening/cash',{
+      method:'POST',body:JSON.stringify(payload)}),
+  reverseInvestmentOpeningPosition: (id:number,reason:string) =>
+    request<{ok:boolean}>('/investments/opening/positions/'+id+'/reverse',{
+      method:'POST',body:JSON.stringify({reason})}),
+  reverseInvestmentOpeningCash: (id:number,reason:string) =>
+    request<{ok:boolean}>('/investments/opening/cash/'+id+'/reverse',{
+      method:'POST',body:JSON.stringify({reason})}),
   investmentMarketDataStatus: () =>
     request<InvestmentMarketDataStatus>('/investments/market-data/status'),
   refreshInvestmentEod: () =>

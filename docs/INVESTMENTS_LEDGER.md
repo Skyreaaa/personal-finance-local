@@ -1,3 +1,115 @@
+## v6: RDN corrections, application footer, language options
+
+- The pooled brokerage cash card accepts a dated **actual RDN cash**
+  reconciliation even after dividend and reinvestment records exist.
+  The first verified snapshot is recorded separately from historical
+  contributions (never copy Rp24m capital into RDN).
+- Correcting a verified snapshot requires a reason (4–200 characters).
+  Previous and updated amount/date and reason are appended to
+  investment_pool_cash_revisions and displayed in the Investments card.
+  Existing dividend, opening shares and reinvestment entries are unchanged.
+  Same-value/same-date resubmission is idempotent.
+- After each correction, the backend replays only cash events after
+  the dated snapshot. If later recorded purchases would make RDN
+  negative, the entire correction is rolled back.
+  In the absence of a verified broker snapshot, dividend minus
+  reinvestment remains marked as unverified recorded cash.
+- SQLite v5 to v6 upgrade is additive and uses an integrity-verified
+  pre-upgrade backup. Historical capital is never automatically RDN.
+- A minimal global footer uses existing PennyGlide tokens and provides
+  local-first context. An Indonesian/English language control persists
+  in localStorage under pennyglide.language and sets document lang.
+  Navigation, major page labels and pooled-investment controls are
+  localized. Some technical diagnostics and backend messages can still
+  appear in their original language; no automatic translation is assumed.
+- Verify mobile/desktop layout, dark mode, cash editing and both language
+  variants on the user's Windows environment after pulling this branch.
+
+---
+
+## Pooled investment model (current Investments UI)
+
+The previous per-investor transaction ledger is preserved in SQLite for
+recovery and compatibility, but its tabs and entry forms are no longer shown.
+Never delete legacy tables to simplify the Investments screen.
+
+- Historical contributions for Rianti (Rp4,000,000), Suastika (Rp15,000,000),
+  Rafha (Rp3,000,000), and Gilang (Rp2,000,000) establish 16.6667%, 62.5%,
+  12.5%, and 8.3333% economic ownership of the pooled portfolio.
+  The actual amounts are queried from active contribution events. Historical
+  contributions are **NOT current brokerage cash**.
+- Opening shares require only total current lots and one overall average buy
+  per ticker. No past buy prices or investor-specific historical lots are
+  invented. Legacy trades are not double-counted.
+- Dividend neto masuk **cash/RDN sekuritas tercatat** otomatis pada tanggal
+  pembayaran, termasuk dividen historis. Aplikasi langsung menghitung
+  total cash yang berasal dari dividen minus reinvestasi. Tanpa snapshot broker,
+  angka ini diberi status dividend_ledger_only: **hasil pencatatan**, bukan
+  saldo bank/sekuritas yang sudah diverifikasi. Kontribusi modal historis
+  tetap BUKAN dana likuid RDN.
+- Operator boleh mengisi **snapshot saldo RDN aktual** pada tanggal tertentu
+  ketika memiliki informasi broker. Setelah itu hanya dividen dan pembelian
+  bertanggal **sesudah** snapshot yang menambah/mengurangi cash tersebut.
+  Transaksi historis pada/sebelum snapshot tetap memengaruhi riwayat dividen,
+  lot dan cost basis, tetapi tidak diakui dua kali sebagai arus kas baru.
+- Hak dividen neto tiap investor dihitung dari persentase modal dan disimpan
+  secara permanen pada setiap catatan, dengan pembulatan terbesar/sisa rupiah.
+- Reinvestasi dividen mengambil dana dari jumlah dividen yang **telah dibayar
+  pada atau sebelum tanggal transaksi**, dikurangi reinvestasi yang sudah
+  dicatat. Tidak boleh menggunakan pembayaran dividen yang tanggalnya lebih
+  baru. Reinvestasi tidak memerlukan snapshot RDN awal jika kas berasal dari
+  dividen tercatat; bila snapshot RDN ada sebelum tanggal transaksi, saldo
+  tersebut juga harus cukup. Input pembelian wajib lot utuh, harga/lembar
+  dan fee. Untuk pembelian yang terjadi setelah tanggal snapshot posisi
+  awal, cost basis dan total lot gabungan naik, persentase investor tetap.
+  Untuk reinvestasi historis pada/sebelum snapshot, operator harus
+  mengonfirmasi bahwa lot dan biaya pembelian SUDAH TERMASUK dalam posisi
+  awal. Pencatatan historis hanya mengurangi cash/dividen dan menambah
+  riwayat; total lot, average buy, dan cost basis tidak berubah.
+  Jika belum termasuk, operator harus merekonsiliasi snapshot, bukan
+  menggandakan posisi.
+- Contoh terkonfirmasi: BMRI 67 lot pada 18 November 2026 sudah mencakup
+  7 lot reinvestasi tanggal 23 Oktober 2026. 7 x 100 x Rp3.860 ditambah fee
+  Rp4.088 = Rp2.706.088. Dengan included_in_opening=true, biaya
+  dibukukan sebagai penggunaan dividen, tanpa menaikkan 67 lot atau
+  mengubah average buy dan cost basis gabungan.
+- Schema v5 menambahkan investment_pool_opening_inclusions secara
+  non-destruktif untuk menghubungkan pembelian historis dengan snapshot.
+  API menerima included_in_opening (default false) dan memerlukan
+  konfirmasi eksplisit untuk pembelian yang mendahului posisi awal.
+  Pembatalan snapshot dengan transaksi historis terkait ditolak;
+  migrasi v4 ke v5 membuat backup SQLite terverifikasi sebelum perubahan.
+- Contoh rekonsiliasi (jika seluruh dividen telah dibayar sebelum tanggal beli):
+  Rp2.897.741 dividen tercatat dikurangi 7 lot BMRI pada Rp3.860/lembar
+  ditambah fee Rp4.088 (= Rp2.706.088) menghasilkan kas dividen tercatat
+  Rp191.653. Angka itu baru dianggap saldo RDN aktual jika cocok dengan
+  laporan sekuritas.
+- Unrealized P/L = dated last close * shares - pooled cost basis.
+  Individual unrealized gains/losses and estimated economic equity are
+  allocated using each investor's proportional capital weight. Equity
+  includes actual brokerage cash once; never adds historic contributions again.
+- The EOD connector requires the Pennyglide backend environment variables
+  PENNYGLIDE_EOD_API_CO_ID_KEY and PENNYGLIDE_EOD_LICENSE_CONFIRMED=true,
+  an active ticker, then manual refresh or
+  PENNYGLIDE_EOD_AUTO_REFRESH=true. Key presence alone is not a successful
+  quote. The UI displays last EOD dates and diagnostic error codes.
+- Old BUY/SELL records are preserved, but deliberately omitted from the pooled
+  position if their economic effect cannot be reconciled with the opening lot
+  snapshot. The new UI shows an unreconciled-record warning.
+- Routes: GET /api/investments/pool; POST /api/investments/pool/cash,
+  /api/investments/pool/dividends, and /api/investments/pool/reinvestments.
+  Existing historical API routes remain for data recoverability.
+
+**Migration:** v3 to v4 is additive, with verified SQLite pre-upgrade backup.
+An actual RDN opening snapshot is optional for a dividend-funded portfolio.
+Recorded dividends immediately credit tracked cash; verified as-of RDN cash is
+still a separate optional reconciliation control. Transactions recorded on/before
+that snapshot are not replayed a second time into actual cash. The reinvest
+form shows the eligible amount at the selected purchase date and a funding
+shortfall if applicable. Real broker cash remains unverified until reconciled.
+
+---
+
 # Pennyglide Investments Ledger — Manual Internal Accounting
 
 This feature adds an accounting-oriented portfolio tracker for a **single personally
@@ -34,23 +146,35 @@ On the enabled Investments tab, after saving a supported brokerage selection in 
 personal workspace:
 
 1. Add participant aliases (no identity/bank numbers requested).
-2. Record virtual capital contributions and withdrawals with dated notes.
-3. Record manual IDX share buys and sells with unit IDR prices, lot totals,
+2. Record **Opening Portfolio Position** per ticker: an as-of date, the
+   portfolio-wide number of lots currently held and its broker-reported average
+   buy (up to two decimal IDR/share). **No historical BUY records or per-investor
+   lot reconstruction are required.** If the per-investor breakdown is unknown,
+   omit allocations entirely: the full opening position is marked **unallocated**
+   and still contributes to total pooled cost basis, market value and unrealized
+   P/L. It contributes **zero** individual investor lots or P/L, since those
+   numbers cannot be verified. If independently known, an exact whole-lot
+   allocation across investors remains supported by the API. Opening positions
+   are **not** recorded as BUYs or capital contributions.
+   Separately record each investor's initial **remaining brokerage cash/RDN**,
+   including an explicit zero balance, before normal trading/capital activity.
+3. Record virtual capital contributions and withdrawals with dated notes.
+4. Record manual IDX share buys and sells with unit IDR prices, lot totals,
    broker fees, and exact allocations per participant.
-4. Record dated manual market quotes. An optional license-gated vendor
+5. Record dated manual market quotes. An optional license-gated vendor
    EOD adapter exists but is OFF until vendor permission and API credentials
    are configured. It is never a real-time trading-price feed.
-5. View each participant's virtual cash, lots, cost basis, unrealized profit/loss
+6. View each participant's virtual cash, lots, cost basis, unrealized profit/loss
    when priced, and realized P/L; view consolidated holdings by ticker.
-6. Download a real XLSX workbook in Investments or through Reports.
-7. Download a **separate** personal finance XLSX in Reports, without combining
+7. Download a real XLSX workbook in Investments or through Reports.
+8. Download a **separate** personal finance XLSX in Reports, without combining
    all pooled assets with the account holder's personal net worth.
-8. Reverse the **latest active stock trade** or **latest recorded cash movement**
+9. Reverse the **latest active stock trade** or **latest recorded cash movement**
    with an explicit correction reason and confirmation. Original rows remain
    stored, and the active ledger is recalculated. Corrections that would leave
    negative participant virtual cash are rejected. Re-enter corrected details
    as a new record.
-9. View the correction audit journal and its Excel sheet. This is an
+10. View the correction audit journal and its Excel sheet. This is an
    application-level local audit, not a cryptographically tamper-proof audit.
 
 ### Important behavior
@@ -70,6 +194,28 @@ personal workspace:
 - Realized P/L = net proceeds - basis released. Unrealized P/L = dated
   manual/EOD market value minus remaining cost basis. Do not sum unrealized
   returns when any active ticker has no price.
+- Opening positions require only **total lots and portfolio-wide average
+  buy** when the historical investor split is unavailable. Such a holding is
+  displayed as **unallocated** in the pooled position table, not assigned to a
+  participant or misreported as the named account holder's personal wealth.
+  The backend still supports a fully known, exact whole-lot allocation via API.
+  A ticker cannot already have an active trade or opening snapshot. Average buy
+  is preserved as integer cents; pooled cost basis is stored in integer rupiah.
+  The opening position represents **existing assets**, not a reconstructed BUY
+  or a cash debit. Selling an unallocated position through the investor-specific
+  trade ledger is deliberately blocked until ownership is reconciled; this
+  prevents fictitious investor-level realized P/L.
+- The 'Posisi Awal' Excel sheet includes **unallocated ticker-level** rows when
+  no participant lot breakdown exists. Pooled valuation includes these assets;
+  individual investor summaries do not claim them.
+- Initial broker/RDN cash is independent from the personal expense ledger
+  and from future capital contributions. One active snapshot per investor is
+  allowed, only while they have no dependent active cash movements or trades.
+- Opening stock/cash snapshots can be reversed with a reason only after their
+  dependent active transactions are reversed. The originals are retained
+  (soft void) and the correction is added to a dedicated opening-audit journal.
+- Recording a new brokerage account selection is disallowed after any stock
+  trade or historical opening snapshot exists, even when subsequently reversed.
 - Records are append-only in this phase: **record trades in chronological
   order**; backdated trades preceding the latest one are rejected.
 - Request IDs make accidental repeated form submissions idempotent.
@@ -89,7 +235,7 @@ personal workspace:
 
 ### Investments: GET /api/investments/report.xlsx
 
-The local browser downloads a workbook with **ten worksheets**:
+The local browser downloads a workbook with **eleven worksheets**:
 
 1. Ringkasan — pooled cash, remaining basis, manual valuations and P/L.
 2. Per Investor — participant-level virtual cash, cost basis, value and profit.
@@ -99,8 +245,11 @@ The local browser downloads a workbook with **ten worksheets**:
 6. Alokasi Lot — per-trade, per-investor allocations and realized basis/P/L.
 7. Mutasi Modal — virtual contributions and withdrawals with a sum formula.
 8. Riwayat Harga — daily/manual quote history, as-of dates and source.
-9. Audit Koreksi — reason, UTC timestamp, transaction ID and action.
-10. Catatan Laporan — accounting basis, source, risks and limitations.
+9. Posisi Awal — manually entered existing stocks and broker/RDN cash,
+   as-of dates, investor allocations and integer-rupiah cost basis.
+10. Audit Koreksi — reason, UTC timestamp, transaction ID and action, including
+    reversals of opening stock/cash snapshots.
+11. Catatan Laporan — accounting basis, source, risks and limitations.
 
 ### Personal finance: GET /api/reports/export.xlsx
 
@@ -117,6 +266,13 @@ claim of compliance with all financial reporting standards.
 ## API
 
 - GET /api/investments/ledger
+- POST /api/investments/opening/positions — request_id, ticker, date,
+  lots, average_buy (string, up to 2 decimals), allocations (empty [] for
+  unknown history, or fully known [{participant_id,lots}]), note
+- POST /api/investments/opening/cash — request_id, participant_id,
+  date, amount (whole IDR, may be 0), note
+- POST /api/investments/opening/positions/{id}/reverse — reason
+- POST /api/investments/opening/cash/{id}/reverse — reason
 - POST /api/investments/participants — name
 - POST /api/investments/cash — request_id, participant_id, direction,
   amount, date, note
@@ -146,7 +302,8 @@ never real-time. See [INVESTMENTS_MARKET_DATA.md](INVESTMENTS_MARKET_DATA.md).
 
 ## Tests and scope
 
-Rust unit tests cover two-investor allocation and fee rounding, average
+Rust unit tests cover opening stock and RDN balances, exact cost basis
+allocation and reversal guards, two-investor trade fee rounding, average
 cost basis, partial/full sale, mixed P/L, idempotency, missing-price N/A,
 cash overdraw, over-selling, wrong allocations and chronological validation.
 Both Excel workbooks are verified as valid XLSX ZIP archives. A synthetic

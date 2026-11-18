@@ -33,6 +33,18 @@ const BROKERS:&[Broker]=&[
 fn broker_by_code(code:&str)->Option<Broker>{
     BROKERS.iter().copied().find(|broker|broker.code==code)
 }
+fn has_investment_records(db:&Connection)->ApiResult<bool>{
+    let count:i64=db.query_row(
+        "SELECT (SELECT COUNT(*) FROM investment_trades) +
+                (SELECT COUNT(*) FROM investment_cash_events) +
+                (SELECT COUNT(*) FROM investment_opening_positions) +
+                (SELECT COUNT(*) FROM investment_opening_cash) +
+                (SELECT COUNT(*) FROM investment_pool_cash_baseline) +
+                (SELECT COUNT(*) FROM investment_pool_dividends) +
+                (SELECT COUNT(*) FROM investment_pool_reinvestments)",
+        [],|r|r.get(0))?;
+    Ok(count>0)
+}
 fn selection(db:&Connection)->ApiResult<Value>{
     let saved=db.query_row(
         "SELECT broker_code FROM investment_accounts WHERE id=1",
@@ -42,10 +54,11 @@ fn selection(db:&Connection)->ApiResult<Value>{
         StatusCode::CONFLICT,"Saved broker no longer appears in the curated catalogue. Contact support.".into()
     ))?;
     let personal=setting(db,"data_mode")?.as_deref()==Some("personal");
+    let editable=personal&&!has_investment_records(db)?;
     Ok(json!({
         "broker_code":broker.code,"broker_name":broker.name,
         "legal_name":broker.legal_name,"selected_by_user":saved.is_some(),
-        "editable":personal,"account_type":"personal",
+        "editable":editable,"account_type":"personal",
         "connection_status":"not_connected",
         "has_live_broker_connection":false,
     }))
@@ -73,10 +86,9 @@ fn choose_broker(db:&Connection,code:&str)->ApiResult<Value>{
     if selected["broker_code"]==broker.code && selected["selected_by_user"]==true {
         return Ok(selected)
     }
-    let trade_count:i64=db.query_row("SELECT COUNT(*) FROM investment_trades",[],|r|r.get(0))?;
-    if trade_count>0 {
+    if has_investment_records(db)?{
         return Err(ApiError(StatusCode::CONFLICT,
-            "Broker cannot be changed after investment trades were recorded. Reconcile or use a new account.".into()))
+            "Broker cannot be changed after recorded trades or opening positions/cash. Reconcile or use a separate account.".into()))
     }
     db.execute(
         "INSERT INTO investment_accounts(id,broker_code,account_type,updated_at) \
@@ -117,6 +129,25 @@ mod tests{
         // transactions. Demo fixture contains pre-seeded transactions.
         let ledger_rows:i64=db.query_row("SELECT COUNT(*) FROM transactions",[],|r|r.get(0)).unwrap();
         assert_eq!(ledger_rows,13);
+    }
+
+    #[test]
+    fn broker_is_locked_after_an_opening_snapshot_without_any_trades(){
+        let db=Connection::open_in_memory().unwrap();
+        crate::initialize(&db).unwrap();
+        db.execute("UPDATE settings SET value='personal' WHERE key='data_mode'",[]).unwrap();
+        choose_broker(&db,"XC").unwrap();
+        db.execute(
+            "INSERT INTO investment_participants(name,created_at)
+             VALUES('Investor A','2026-11-01T00:00:00Z')",[]).unwrap();
+        db.execute(
+            "INSERT INTO investment_opening_cash
+             (request_id,participant_id,as_of,amount,note,recorded_at)
+             VALUES('opening-test-cash-1',1,'2026-11-01',100000,'','2026-11-01T00:00:00Z')",
+            []).unwrap();
+        assert_eq!(selection(&db).unwrap()["editable"],false);
+        assert!(choose_broker(&db,"PD").is_err());
+        assert_eq!(selection(&db).unwrap()["broker_code"],"XC");
     }
     #[test]
     fn demo_cannot_save_personal_brokerage_selection(){
