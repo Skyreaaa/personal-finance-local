@@ -623,7 +623,10 @@ mod tests{
         // RDN baseline. The later actual RDN balance already includes them.
         assert!(record_dividend(&mut db,&bad).is_ok());
         assert_eq!(cash(&db).unwrap().balance,Some(500_000));
-        assert_eq!(available_dividend(&db).unwrap(),0);
+        // Dividends are available in the recorded dividend ledger even when
+        // the verified RDN snapshot already includes their historical cash.
+        assert_eq!(available_dividend(&db).unwrap(),300_000);
+        assert_eq!(cash(&db).unwrap().status,"reconciled_baseline");
         assert_eq!(summary(&db).unwrap()["investors"][1]["dividends_received"],187_500);
         assert_eq!(summary(&db).unwrap()["contribution_total"],24_000_000);
     }
