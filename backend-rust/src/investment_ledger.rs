@@ -631,19 +631,21 @@ fn opening_cash_rows(db:&Connection)->ApiResult<Vec<OpeningCashRow>>{
          FROM investment_opening_cash o
          JOIN investment_participants p ON p.id=o.participant_id
          WHERE o.voided_at IS NULL ORDER BY o.as_of DESC,o.id DESC")?;
-    Ok(stmt.query_map([],|r|Ok(OpeningCashRow{
+    let rows=stmt.query_map([],|r|Ok(OpeningCashRow{
         id:r.get(0)?,participant_id:r.get(1)?,participant:r.get(2)?,
         date:r.get(3)?,amount:r.get(4)?,note:r.get(5)?,
-    }))?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 fn opening_audit_rows(db:&Connection)->ApiResult<Vec<OpeningAuditRow>>{
     let mut stmt=db.prepare(
         "SELECT id,event_type,target_id,recorded_at,reason
          FROM investment_opening_audit ORDER BY id DESC")?;
-    Ok(stmt.query_map([],|r|Ok(OpeningAuditRow{
+    let rows=stmt.query_map([],|r|Ok(OpeningAuditRow{
         id:r.get(0)?,event_type:r.get(1)?,target_id:r.get(2)?,
         recorded_at:r.get(3)?,reason:r.get(4)?,
-    }))?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 // Parse up to two decimal places in IDR/share without floating-point money.
 // e.g., "4321.25" => 432125 cents, then round total basis once to whole IDR.
