@@ -47,9 +47,6 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
   const [openingNote,setOpeningNote]=useState('');
   const [openingKey,setOpeningKey]=useState(requestId);
   const [openingConfirmed,setOpeningConfirmed]=useState(false);
-  const [openingAllocations,setOpeningAllocations]=useState<Allocation[]>([
-    {participant_id:'',lots:''}
-  ]);
   const [openingCashParticipant,setOpeningCashParticipant]=useState('');
   const [openingCashDate,setOpeningCashDate]=useState(today);
   const [openingCashAmount,setOpeningCashAmount]=useState('');
@@ -73,10 +70,6 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
     if(next.overview.participants.length){
       setCashParticipant(prev=>prev||String(next.overview.participants[0].id));
       setOpeningCashParticipant(prev=>prev||String(next.overview.participants[0].id));
-      setOpeningAllocations(prev=>prev.map((row,i)=>({
-        ...row,participant_id:row.participant_id||
-          (i===0?String(next.overview.participants[0].id):''),
-      })));
       setAllocations(prev=>prev.map((row,i)=>({
         ...row,participant_id:row.participant_id|| (i===0?String(next.overview.participants[0].id):''),
       })));
@@ -165,25 +158,18 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
     }catch(e){setError((e as Error).message)}
     finally{setEodRefreshBusy(false)}
   }
-  const openingAllocatedLots=openingAllocations.reduce((sum,row)=>sum+
-    (Number(row.lots)||0),0);
   const openingLotsValue=Number(openingLots);
-  const openingAllocationValid=Number.isSafeInteger(openingLotsValue)&&
-    openingLotsValue>0&&openingLotsValue<=100_000&&
-    openingAllocatedLots===openingLotsValue &&
-    openingAllocations.length<=100&&
-    openingAllocations.every(a=>a.participant_id!==''&&
-      Number.isSafeInteger(Number(a.lots))&&Number(a.lots)>0)&&
-    new Set(openingAllocations.map(a=>a.participant_id)).size===openingAllocations.length;
+  const openingLotsValid=openingLots.trim()!==''&&Number.isSafeInteger(openingLotsValue)&&
+    openingLotsValue>0&&openingLotsValue<=100_000;
   const openingAverageValid=/^(?:\d+)(?:\.\d{1,2})?$/.test(openingAverage.trim())&&
     Number(openingAverage)>0&&Number(openingAverage)<=1_000_000_000_000;
-  const openingCostPreview=openingAverageValid&&openingAllocationValid?
+  const openingCostPreview=openingAverageValid&&openingLotsValid?
     Math.round(openingLotsValue*100*Number(openingAverage)):0;
-  const openingPositionValid=openingConfirmed&&openingAllocationValid&&
+  const openingPositionValid=openingConfirmed&&openingLotsValid&&
     openingAverageValid&&Number.isSafeInteger(openingCostPreview)&&
     openingCostPreview>0&&openingCostPreview<=1_000_000_000_000&&
     /^[A-Z0-9]{2,8}$/.test(openingTicker.trim().toUpperCase())&&
-    !!openingDate&&openingDate<=today()&&participants.length>0;
+    !!openingDate&&openingDate<=today();
   const openingCashValue=Number(openingCashAmount);
   const openingCashValid=openingCashConfirmed&&!!openingCashParticipant&&
     openingCashAmount.trim()!==''&&Number.isSafeInteger(openingCashValue)&&
@@ -200,7 +186,7 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
     <header className="investment-ledger-heading">
       <div><div className="kicker">PORTFOLIO LEDGER · MANUAL INTERNAL RECORDS</div>
         <h2>Investors &amp; holdings</h2>
-        <p>Separate every investor's virtual cash, lots, cost basis and profit/loss.</p></div>
+        <p>Track brokerage-wide holdings and verified investor allocations separately. Unknown historical ownership remains unallocated.</p></div>
       <div className="investment-ledger-actions">
         <button className="secondary" disabled={busy||loading} onClick={()=>void perform(()=>load(),'Portfolio refreshed.')}>
           <RefreshCw size={16}/> Refresh
@@ -257,7 +243,14 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
         <p className="investment-price-warning">
           At least one held ticker has a quote older than 7 days. Reported P/L uses historical dated prices, not current market values.
         </p>}
-      {ledger.overview.unpriced_tickers.length>0&&<p className="investment-price-warning">
+      {ledger.overview.holdings.some(h=>h.participant_id===-1)&&
+         <p className="investment-price-warning" role="status">
+           Some opening stock holdings are pooled but not attributed to any investor.
+           Portfolio totals include those shares, while investor-level cost basis and
+           profit/loss deliberately exclude them. Record investor-specific sales only
+           after the ownership split is independently reconciled.
+         </p>}
+       {ledger.overview.unpriced_tickers.length>0&&<p className="investment-price-warning">
         No manual price for {ledger.overview.unpriced_tickers.join(', ')}. Market value and unrealized P/L remain unavailable until priced.
       </p>}
       <section className="card investment-ledger-card">
@@ -285,8 +278,11 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
               <span>Cost basis {money(group.cost)} · Market value {group.market===null?'N/A':money(group.market)}</span>
             </div>
             <div className="investment-trade-parts">
-              {group.owners.map(owner=><span key={owner.name}>{owner.name}: {owner.lots} lots
-                {' · '+(group.lots>0?(owner.lots/group.lots*100).toFixed(1):'0')+'% virtual allocation'}
+              {group.owners.map(owner=><span key={owner.name}>
+                {owner.name}: {owner.lots} lots
+                {owner.name.startsWith('Unallocated opening') ?
+                  ' · investor allocation not established' :
+                  ' · '+(group.lots>0?(owner.lots/group.lots*100).toFixed(1):'0')+'% of total lots'}
               </span>)}
             </div>
           </div>)}
@@ -326,19 +322,17 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
               request_id:openingKey,ticker:openingTicker.trim().toUpperCase(),
               date:openingDate,lots:Number(openingLots),average_buy:openingAverage.trim(),
               note:openingNote.trim(),
-              allocations:openingAllocations.map(a=>({
-                participant_id:Number(a.participant_id),lots:Number(a.lots)
-              })),
+              allocations:[], // Unknown historical investor lots are not fabricated.
             }),'Opening stock position recorded without a cash debit.',()=>{
               setOpeningKey(requestId());setOpeningTicker('');setOpeningLots('');
               setOpeningAverage('');setOpeningNote('');setOpeningConfirmed(false);
-              setOpeningAllocations([{participant_id:participants[0]?String(participants[0].id):'',lots:''}]);
             });
           }}>
             <h3>Record existing stock holdings</h3>
             <p>One snapshot per ticker, before its first trade in this ledger.
-              Enter total lots and your broker's average buy in IDR per share (maximum two decimals).
-              Allocate full lots to investors; no trade or fee is fabricated.</p>
+              Enter only the total lots currently held and the portfolio-wide average buy in
+              IDR per share (maximum two decimals). Historical BUY records and individual
+              investor lots are not required or reconstructed.</p>
             <div className="investment-trade-fields">
               <label>IDX ticker<input required maxLength={8} placeholder="BBCA"
                 value={openingTicker} onChange={e=>setOpeningTicker(e.target.value.toUpperCase())}/></label>
@@ -350,36 +344,12 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
                 placeholder="4321.25" value={openingAverage}
                 onChange={e=>setOpeningAverage(e.target.value)}/></label>
             </div>
-            <div className="investment-allocation-heading">
-              <h4>Virtual opening ownership</h4>
-              <span className={openingAllocationValid?'allocation-balanced':'allocation-unbalanced'}>
-                {openingAllocatedLots} / {openingLots||'0'} lots allocated
-              </span>
-            </div>
-            <div className="investment-allocation-list">
-              {openingAllocations.map((row,index)=><div className="investment-allocation-row" key={index}>
-                <label>Investor<select value={row.participant_id}
-                    onChange={e=>setOpeningAllocations(rows=>rows.map((r,i)=>i===index?
-                      {...r,participant_id:e.target.value}:r))}>
-                    <option value="">Choose investor</option>
-                    {participants.map(person=><option value={person.id} key={person.id}>{person.name}</option>)}
-                  </select></label>
-                <label>Lots<input type="number" min="1" step="1" value={row.lots}
-                  onChange={e=>setOpeningAllocations(rows=>rows.map((r,i)=>i===index?
-                    {...r,lots:e.target.value}:r))}/></label>
-                <button type="button" className="secondary investment-remove"
-                  disabled={busy||openingAllocations.length===1}
-                  aria-label={'Remove opening ownership allocation '+(index+1)}
-                  onClick={()=>setOpeningAllocations(rows=>rows.filter((_,i)=>i!==index))}>
-                  <Trash2 size={16}/>
-                </button>
-              </div>)}
-            </div>
-            <button type="button" className="secondary investment-add-allocation"
-              disabled={busy||participants.length===0||openingAllocations.length>=participants.length}
-              onClick={()=>setOpeningAllocations(rows=>[...rows,{participant_id:'',lots:''}])}>
-              <Plus size={16}/> Add investor allocation
-            </button>
+            <p className="investment-price-warning" role="note">
+              <strong>Investor splits: unknown.</strong> This opening stock position belongs
+              to the combined portfolio. Pennyglide will calculate total cost basis and market
+              value, but will not assign opening shares or profits to any named
+              investor without supporting allocation data.
+            </p>
             <p className="investment-opening-preview" role="status">
               Estimated total opening basis: {openingCostPreview>0?money(openingCostPreview):'—'}
               <small>Authoritative basis is calculated in integer rupiah by the backend.</small>
@@ -390,8 +360,8 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
             <label className="investment-correction-checkbox">
               <input type="checkbox" checked={openingConfirmed}
                 onChange={e=>setOpeningConfirmed(e.target.checked)}/>
-              I verified total lots, average buy and each investor's allocation.
-              This opening balance is not a new purchase.
+              I verified the total existing lots and portfolio-wide average buy.
+              Individual historical lots are unknown, and this is not a new purchase.
             </label>
             <button type="submit" className="primary" disabled={busy||!openingBackendReady||!openingPositionValid}>
               <Check size={16}/> Save opening position
@@ -445,6 +415,7 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
               <span>{item.date} · average buy {moneyDecimal(item.average_buy)} / share</span>
             </div>
             <div className="investment-trade-parts">
+              {item.allocations.length===0&&<span>Unallocated · historical per-investor lots unknown</span>}
               {item.allocations.map(a=><span key={a.participant_id}>
                 {a.participant}: {a.lots} lots · {money(a.cost_basis)} basis
               </span>)}

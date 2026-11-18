@@ -34,11 +34,16 @@ On the enabled Investments tab, after saving a supported brokerage selection in 
 personal workspace:
 
 1. Add participant aliases (no identity/bank numbers requested).
-2. Record **Opening Portfolio Position** per ticker: an as-of date, the total
-   already-owned lots, the broker's average buy (up to two decimal IDR/share),
-   and an exact whole-lot allocation across investors. The backend allocates
-   the integer-rupiah total cost basis proportionally, including rounding residue.
-   Opening positions are **not** recorded as BUYs or capital contributions.
+2. Record **Opening Portfolio Position** per ticker: an as-of date, the
+   portfolio-wide number of lots currently held and its broker-reported average
+   buy (up to two decimal IDR/share). **No historical BUY records or per-investor
+   lot reconstruction are required.** If the per-investor breakdown is unknown,
+   omit allocations entirely: the full opening position is marked **unallocated**
+   and still contributes to total pooled cost basis, market value and unrealized
+   P/L. It contributes **zero** individual investor lots or P/L, since those
+   numbers cannot be verified. If independently known, an exact whole-lot
+   allocation across investors remains supported by the API. Opening positions
+   are **not** recorded as BUYs or capital contributions.
    Separately record each investor's initial **remaining brokerage cash/RDN**,
    including an explicit zero balance, before normal trading/capital activity.
 3. Record virtual capital contributions and withdrawals with dated notes.
@@ -77,11 +82,20 @@ personal workspace:
 - Realized P/L = net proceeds - basis released. Unrealized P/L = dated
   manual/EOD market value minus remaining cost basis. Do not sum unrealized
   returns when any active ticker has no price.
-- Opening positions require exact per-investor **whole-lot allocation**, and
-  a ticker cannot already have an active trade or opening snapshot. Starting
-  average buy is preserved as integer cents; total and investor cost basis are
-  integer rupiah. This opening position represents **existing assets**, not a
-  historical reconstructed BUY or cash debit.
+- Opening positions require only **total lots and portfolio-wide average
+  buy** when the historical investor split is unavailable. Such a holding is
+  displayed as **unallocated** in the pooled position table, not assigned to a
+  participant or misreported as the named account holder's personal wealth.
+  The backend still supports a fully known, exact whole-lot allocation via API.
+  A ticker cannot already have an active trade or opening snapshot. Average buy
+  is preserved as integer cents; pooled cost basis is stored in integer rupiah.
+  The opening position represents **existing assets**, not a reconstructed BUY
+  or a cash debit. Selling an unallocated position through the investor-specific
+  trade ledger is deliberately blocked until ownership is reconciled; this
+  prevents fictitious investor-level realized P/L.
+- The 'Posisi Awal' Excel sheet includes **unallocated ticker-level** rows when
+  no participant lot breakdown exists. Pooled valuation includes these assets;
+  individual investor summaries do not claim them.
 - Initial broker/RDN cash is independent from the personal expense ledger
   and from future capital contributions. One active snapshot per investor is
   allowed, only while they have no dependent active cash movements or trades.
@@ -141,8 +155,8 @@ claim of compliance with all financial reporting standards.
 
 - GET /api/investments/ledger
 - POST /api/investments/opening/positions — request_id, ticker, date,
-  lots, average_buy (string, up to 2 decimals), allocations
-  [{participant_id,lots}], note
+  lots, average_buy (string, up to 2 decimals), allocations (empty [] for
+  unknown history, or fully known [{participant_id,lots}]), note
 - POST /api/investments/opening/cash — request_id, participant_id,
   date, amount (whole IDR, may be 0), note
 - POST /api/investments/opening/positions/{id}/reverse — reason

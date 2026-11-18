@@ -10,6 +10,9 @@ use std::collections::{BTreeMap,BTreeSet};
 
 const MAX_IDR:i64=1_000_000_000_000;
 const LOT_SIZE:i64=100;
+// Internal display-only bucket for existing holdings with unknown investor split.
+// This is NOT a participant and must never receive investor P/L or cash flows.
+const UNATTRIBUTED_HOLDER:i64=-1;
 
 pub fn initialize(db:&Connection)->rusqlite::Result<()>{
     db.execute_batch(r#"
@@ -278,6 +281,28 @@ fn accounting(db:&Connection)->ApiResult<Accounting>{
             slot.basis=slot.basis.checked_add(basis).ok_or_else(||invalid("Opening basis overflow"))?;
         }
     }
+    // Existing pooled positions can be recorded from brokerage totals even
+    // when historical per-investor lot ownership is not known.
+    // Keep them separate from real investor holdings until reconciled.
+    {
+        let mut stmt=db.prepare(
+            "SELECT p.ticker,p.shares,p.cost_basis
+             FROM investment_opening_positions p
+             WHERE p.voided_at IS NULL AND NOT EXISTS(
+               SELECT 1 FROM investment_opening_allocations a WHERE a.opening_id=p.id
+             ) ORDER BY p.as_of,p.id")?;
+        let rows=stmt.query_map([],|r|Ok((
+            r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?
+        )))?;
+        for row in rows{
+            let(ticker,shares,basis)=row?;
+            let slot=holdings.entry((UNATTRIBUTED_HOLDER,ticker)).or_default();
+            slot.shares=slot.shares.checked_add(shares)
+                .ok_or_else(||invalid("Unallocated opening shares overflow"))?;
+            slot.basis=slot.basis.checked_add(basis)
+                .ok_or_else(||invalid("Unallocated opening basis overflow"))?;
+        }
+    }
     let mut quote_map:BTreeMap<String,(i64,String,String)>=BTreeMap::new();
     {
         let mut stmt=db.prepare("SELECT ticker,price_per_share,price_as_of FROM investment_quotes")?;
@@ -384,6 +409,30 @@ fn overview(db:&Connection)->ApiResult<Overview>{
             market_value:if missing{None}else{Some(personal_market)},
             unrealized_pnl:if missing{None}else{Some(personal_market-personal_basis)},
             total_equity:if missing{None}else{cash.checked_add(personal_market)},
+        });
+    }
+    // Include unattributed stocks in the pooled NAV, while deliberately NOT
+    // assigning shares, cost basis or profits to any named investor.
+    for ((holder,ticker),slot) in &state.holdings{
+        if *holder!=UNATTRIBUTED_HOLDER || slot.shares==0{continue}
+        let quoted=state.quotes.get(ticker);
+        let market=if let Some((price,_,_))=quoted{
+            Some(mul(slot.shares,*price)?)
+        }else{any_unpriced.insert(ticker.clone());None};
+        total_basis=total_basis.checked_add(slot.basis)
+            .ok_or_else(||invalid("Unallocated basis total overflow"))?;
+        total_market=total_market.checked_add(market.unwrap_or(0))
+            .ok_or_else(||invalid("Unallocated market total overflow"))?;
+        rows.push(Holding{
+            participant_id:UNATTRIBUTED_HOLDER,
+            participant:"Unallocated opening (investor split unknown)".into(),
+            ticker:ticker.clone(),shares:slot.shares,lots:slot.shares/LOT_SIZE,
+            cost_basis:slot.basis,average_price:slot.basis as f64/slot.shares as f64,
+            realized_pnl:0,
+            quote:quoted.map(|(v,_,_)|*v),
+            quote_date:quoted.map(|(_,d,_)|d.clone()),
+            quote_source:quoted.map(|(_,_,source)|source.clone()),
+            market_value:market,unrealized_pnl:market.map(|v|v-slot.basis),
         });
     }
     let fully_priced=any_unpriced.is_empty();
@@ -673,7 +722,8 @@ fn average_buy_cents(raw:&str)->ApiResult<i64>{
 #[derive(Deserialize)]
 pub struct OpeningPositionInput{
     request_id:String,ticker:String,date:String,lots:i64,
-    average_buy:String,allocations:Vec<AllocationInput>,
+    average_buy:String,
+    #[serde(default)]allocations:Vec<AllocationInput>,
     #[serde(default)]note:String,
 }
 fn record_opening_position(db:&mut Connection,input:&OpeningPositionInput)->ApiResult<i64>{
@@ -689,9 +739,11 @@ fn record_opening_position(db:&mut Connection,input:&OpeningPositionInput)->ApiR
     let basis128=(i128::from(shares)*i128::from(avg)+50)/100;
     let basis=i64::try_from(basis128).map_err(|_|invalid("Opening cost basis exceeds range"))?;
     if basis<=0||basis>MAX_IDR{return Err(invalid("Opening cost basis exceeds the supported limit"))}
-    if input.allocations.is_empty()||input.allocations.len()>100{
-        return Err(invalid("Allocate opening lots to at least one investor"))
+    if input.allocations.len()>100{
+        return Err(invalid("Opening position can have at most 100 investor allocations"))
     }
+    // Empty allocations are intentional: only pooled lots and pooled
+    // average buy survived, so do not invent per-person historical lots.
     let mut unique=BTreeSet::new();
     let mut allocated_lots=0i64;
     for row in &input.allocations{
@@ -705,8 +757,8 @@ fn record_opening_position(db:&mut Connection,input:&OpeningPositionInput)->ApiR
             |r|r.get(0)).optional()?;
         if exists.is_none(){return Err(invalid("Unknown opening-position investor"))}
     }
-    if allocated_lots!=input.lots{
-        return Err(invalid("Opening allocations must equal total brokerage lots exactly"))
+    if !input.allocations.is_empty() && allocated_lots!=input.lots{
+        return Err(invalid("If supplied, opening allocations must equal total brokerage lots exactly"))
     }
     // A repeated request is idempotent only when its full snapshot matches.
     let existing:Option<(i64,String,String,i64,i64,String)>=db.query_row(
@@ -1221,6 +1273,63 @@ mod tests{
                 AllocationInput{participant_id:b,lots:3},
             ],
         }
+    }
+
+    #[test]
+    fn pooled_opening_needs_only_total_lots_and_portfolio_average_buy(){
+        let(mut db,a,_b)=fixture();
+        // The HTTP payload does not even need an allocations field.
+        let input:OpeningPositionInput=serde_json::from_value(json!({
+            "request_id":"unknown-history-opening-001",
+            "ticker":"BMRI",
+            "date":"2026-11-01",
+            "lots":10,
+            "average_buy":"4321.25",
+            "note":"Portfolio-wide broker figures only"
+        })).unwrap();
+        assert!(input.allocations.is_empty());
+        let opening_id=record_opening_position(&mut db,&input).unwrap();
+        assert_eq!(record_opening_position(&mut db,&input).unwrap(),opening_id);
+        let stored=opening_position_rows(&db).unwrap();
+        assert_eq!(stored.len(),1);
+        assert!(stored[0].allocations.is_empty());
+        assert_eq!(stored[0].cost_basis,4_321_250);
+        let portfolio=overview(&db).unwrap();
+        assert_eq!(portfolio.cash_total,0);
+        assert_eq!(portfolio.trade_count,0);
+        assert_eq!(portfolio.cost_basis_total,4_321_250);
+        assert_eq!(portfolio.holdings.len(),1);
+        let pooled=&portfolio.holdings[0];
+        assert_eq!(pooled.participant_id,UNATTRIBUTED_HOLDER);
+        assert_eq!((pooled.ticker.as_str(),pooled.lots,pooled.shares),("BMRI",10,1000));
+        assert_eq!(pooled.cost_basis,4_321_250);
+        assert!(pooled.participant.contains("Unallocated"));
+        assert!(portfolio.market_value.is_none());
+        assert_eq!(held_symbols(&db).unwrap(),vec!["BMRI".to_string()]);
+        for person in portfolio.participants{
+            assert_eq!(person.remaining_cost_basis,0);
+            assert_eq!(person.realized_pnl,0);
+        }
+        record_quote(&db,&QuoteInput{
+            ticker:"BMRI".into(),price:5_000,as_of:"2026-11-02".into()
+        }).unwrap();
+        let valued=overview(&db).unwrap();
+        assert_eq!(valued.market_value,Some(5_000_000));
+        assert_eq!(valued.unrealized_pnl,Some(678_750));
+        assert_eq!(valued.equity_total,Some(5_000_000));
+        let forbidden_sale=record_trade(&mut db,&TradeInput{
+            request_id:"sale-unknown-ownership-001".into(),side:"sell".into(),
+            ticker:"BMRI".into(),date:"2026-11-03".into(),
+            price:5_000,lots:1,fee:0,note:String::new(),
+            allocations:vec![AllocationInput{participant_id:a,lots:1}]
+        });
+        assert!(forbidden_sale.is_err()); // Unknown stock is not anyone's stock.
+        assert_eq!(overview(&db).unwrap().cost_basis_total,4_321_250);
+        let export=report_bytes(&db).unwrap();
+        assert!(export.starts_with(b"PK\x03\x04"));
+        reverse_opening_position(&mut db,opening_id,"Historical amount corrected").unwrap();
+        assert!(overview(&db).unwrap().holdings.is_empty());
+        assert_eq!(opening_audit_rows(&db).unwrap().len(),1);
     }
     #[test]
     fn opening_snapshots_seed_exact_holdings_and_cash_without_false_trades(){
@@ -1932,6 +2041,17 @@ fn report_bytes(db:&Connection)->ApiResult<Vec<u8>>{
         let fmt=Format::new().set_num_format(r#""Rp" #,##0.00;[Red]("Rp" #,##0.00);"-""#);
         let mut index=0u32;
         for entry in &opening_positions{
+            if entry.allocations.is_empty(){
+                let row=6+index;index+=1;
+                excel_text(ws,row,0,"POSISI SAHAM")?;
+                excel_date(ws,row,1,&entry.date)?;
+                excel_text(ws,row,2,&entry.ticker)?;
+                excel_text(ws,row,3,"BELUM TERALOKASI")?;
+                excel_integer(ws,row,4,entry.lots)?;
+                ws.write_number_with_format(row,5,entry.average_buy,&fmt)?;
+                excel_money(ws,row,6,entry.cost_basis)?;
+                excel_text(ws,row,7,&entry.note)?;
+            }
             for a in &entry.allocations{
                 let row=6+index;index+=1;
                 excel_text(ws,row,0,"POSISI SAHAM")?;
