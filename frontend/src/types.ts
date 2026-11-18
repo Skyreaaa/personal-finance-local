@@ -90,10 +90,11 @@ export interface PooledInvestor {
 }
 export interface PooledHolding {
   ticker:string;lots:number;average_buy:number;cost_basis:number;
+  opening_as_of:string|null;
   close:number|null;close_as_of:string|null;price_source:string|null;
   market_value:number|null;unrealized_pnl:number|null;
 }
-export interface PooledCash {as_of:string|null;initial:number|null;balance:number|null}
+export interface PooledCash {as_of:string|null;initial:number|null;balance:number|null;status:"unknown"|"dividend_ledger_only"|"reconciled_baseline"}
 export interface PooledDividend {id:number;ticker:string;date:string;amount:number;note:string;allocations:{investor:string;amount:number}[]}
 export interface PooledReinvestment {id:number;ticker:string;date:string;lots:number;price:number;fee:number;cost:number;note:string}
 export interface PooledInvestment {

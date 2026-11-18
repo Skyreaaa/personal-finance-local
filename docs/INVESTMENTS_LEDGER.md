@@ -12,23 +12,33 @@ Never delete legacy tables to simplify the Investments screen.
 - Opening shares require only total current lots and one overall average buy
   per ticker. No past buy prices or investor-specific historical lots are
   invented. Legacy trades are not double-counted.
-- Actual residual brokerage cash (RDN) must be entered as a separate baseline.
-  Schema v4 does not copy contribution amounts into this cash balance, which
-  remains unknown until the operator verifies it.
-- Enter net dividends received, **including historical dividends** from
-  before the current RDN snapshot or before RDN has been entered at all.
-  Their entitlement is allocated to investors using deterministic largest-
-  remainder rounding, without inventing an actual cash balance.
-  Dividends on or before the dated RDN cash snapshot do **not** increase
-  that balance again. Only later receipts affect the tracked RDN balance.
-- Reinvest received dividends using whole lots, price and actual fees only
-  **after the RDN baseline date**. The full purchase cost must be funded
-  by eligible dividends actually received after that snapshot and no later
-  than the purchase date, and by sufficient available RDN. Earlier historical
-  dividends do not become spendable merely because they were recorded.
-  Purchase cost is deducted from RDN, total lots and average buy update,
-  and investor percentages remain unchanged. No fictitious per-person lots
-  or past broker buys are created.
+- Dividend neto masuk **cash/RDN sekuritas tercatat** otomatis pada tanggal
+  pembayaran, termasuk dividen historis. Aplikasi langsung menghitung
+  total cash yang berasal dari dividen minus reinvestasi. Tanpa snapshot broker,
+  angka ini diberi status dividend_ledger_only: **hasil pencatatan**, bukan
+  saldo bank/sekuritas yang sudah diverifikasi. Kontribusi modal historis
+  tetap BUKAN dana likuid RDN.
+- Operator boleh mengisi **snapshot saldo RDN aktual** pada tanggal tertentu
+  ketika memiliki informasi broker. Setelah itu hanya dividen dan pembelian
+  bertanggal **sesudah** snapshot yang menambah/mengurangi cash tersebut.
+  Transaksi historis pada/sebelum snapshot tetap memengaruhi riwayat dividen,
+  lot dan cost basis, tetapi tidak diakui dua kali sebagai arus kas baru.
+- Hak dividen neto tiap investor dihitung dari persentase modal dan disimpan
+  secara permanen pada setiap catatan, dengan pembulatan terbesar/sisa rupiah.
+- Reinvestasi dividen mengambil dana dari jumlah dividen yang **telah dibayar
+  pada atau sebelum tanggal transaksi**, dikurangi reinvestasi yang sudah
+  dicatat. Tidak boleh menggunakan pembayaran dividen yang tanggalnya lebih
+  baru. Reinvestasi tidak memerlukan snapshot RDN awal jika kas berasal dari
+  dividen tercatat; bila snapshot RDN ada sebelum tanggal transaksi, saldo
+  tersebut juga harus cukup. Input pembelian wajib lot utuh, harga/lembar
+  dan fee. Cost basis dan total lot gabungan naik, persentase investor tetap.
+  Reinvestasi pada/sebelum tanggal snapshot **posisi awal saham** ditolak,
+  karena pembeliannya mungkin sudah tercakup dalam total lot awal.
+- Contoh rekonsiliasi (jika seluruh dividen telah dibayar sebelum tanggal beli):
+  Rp2.897.741 dividen tercatat dikurangi 7 lot BMRI pada Rp3.860/lembar
+  ditambah fee Rp4.088 (= Rp2.706.088) menghasilkan kas dividen tercatat
+  Rp191.653. Angka itu baru dianggap saldo RDN aktual jika cocok dengan
+  laporan sekuritas.
 - Unrealized P/L = dated last close * shares - pooled cost basis.
   Individual unrealized gains/losses and estimated economic equity are
   allocated using each investor's proportional capital weight. Equity
@@ -46,11 +56,12 @@ Never delete legacy tables to simplify the Investments screen.
   Existing historical API routes remain for data recoverability.
 
 **Migration:** v3 to v4 is additive, with verified SQLite pre-upgrade backup.
-The operator must record the actual RDN balance on a verified as-of date.
-Historical dividend entries remain valid and visible for investor allocation,
-but receipts on or before that snapshot are excluded from the subsequent RDN
-cash flow. The investment form explains why an attempted reinvestment is
-unavailable and shows any shortfall rather than silently disabling the button.
+An actual RDN opening snapshot is optional for a dividend-funded portfolio.
+Recorded dividends immediately credit tracked cash; verified as-of RDN cash is
+still a separate optional reconciliation control. Transactions recorded on/before
+that snapshot are not replayed a second time into actual cash. The reinvest
+form shows the eligible amount at the selected purchase date and a funding
+shortfall if applicable. Real broker cash remains unverified until reconciled.
 
 ---
 

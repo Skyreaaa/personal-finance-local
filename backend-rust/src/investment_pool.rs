@@ -122,6 +122,7 @@ fn allocate(amount:i64,capital:&[Capital])->ApiResult<Vec<(i64,i64)>>{
 #[derive(Serialize)]
 struct Position{
     ticker:String,lots:i64,average_buy:f64,cost_basis:i64,
+    opening_as_of:Option<String>,
     close:Option<i64>,close_as_of:Option<String>,price_source:Option<String>,
     market_value:Option<i64>,unrealized_pnl:Option<i64>,
 }
@@ -154,6 +155,10 @@ fn positions(db:&Connection)->ApiResult<Vec<Position>>{
     let mut output=Vec::new();
     for(ticker,(shares,basis))in rows{
         if shares<=0{continue}
+        let opening_as_of:Option<String>=db.query_row(
+            "SELECT MAX(as_of) FROM investment_opening_positions
+             WHERE ticker=?1 AND voided_at IS NULL",
+            [&ticker],|r|r.get(0))?;
         let manual:Option<(i64,String)>=db.query_row(
             "SELECT price_per_share,price_as_of FROM investment_quotes WHERE ticker=?1",
             [&ticker],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
@@ -167,7 +172,7 @@ fn positions(db:&Connection)->ApiResult<Vec<Position>>{
             .ok_or_else(||invalid("Market value overflow"))).transpose()?;
         output.push(Position{
             ticker,lots:shares/LOT_SIZE,average_buy:basis as f64/shares as f64,
-            cost_basis:basis,close:quote.as_ref().map(|x|x.0),
+            cost_basis:basis,opening_as_of,close:quote.as_ref().map(|x|x.0),
             close_as_of:quote.as_ref().map(|x|x.1.clone()),
             price_source:quote.as_ref().map(|x|x.2.clone()),
             market_value:market,unrealized_pnl:market.map(|v|v-basis),
@@ -176,40 +181,74 @@ fn positions(db:&Connection)->ApiResult<Vec<Position>>{
     Ok(output)
 }
 #[derive(Debug,Serialize)]
-struct Cash {as_of:Option<String>,initial:Option<i64>,balance:Option<i64>}
+struct Cash {
+    as_of:Option<String>,initial:Option<i64>,balance:Option<i64>,
+    // Without a brokerage snapshot, calculated cash is ONLY a sum of
+    // recorded dividends minus recorded reinvestments, not verified RDN.
+    status:&'static str,
+}
 fn cash(db:&Connection)->ApiResult<Cash>{
     let initial:Option<(i64,String)>=db.query_row(
         "SELECT amount,as_of FROM investment_pool_cash_baseline WHERE id=1",
         [],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     // Cash baseline is a verified as-of balance: receipts or purchases on/before
     // that date are ALREADY reflected in it and must not be replayed into RDN.
-    let balance=if let Some((amount,as_of))=initial.as_ref(){
+    let (balance,status)=if let Some((amount,as_of))=initial.as_ref(){
         let dividends:i64=db.query_row(
             "SELECT COALESCE(SUM(amount),0) FROM investment_pool_dividends WHERE paid_on>?1",
             [as_of],|r|r.get(0))?;
         let purchases:i64=db.query_row(
             "SELECT COALESCE(SUM(cost),0) FROM investment_pool_reinvestments WHERE traded_on>?1",
             [as_of],|r|r.get(0))?;
-        Some(amount.checked_add(dividends).and_then(|v|v.checked_sub(purchases))
-            .ok_or_else(||invalid("Brokerage cash overflow"))?)
-    }else{None};
+        (Some(amount.checked_add(dividends).and_then(|v|v.checked_sub(purchases))
+            .ok_or_else(||invalid("Brokerage cash overflow"))?),"reconciled_baseline")
+    }else{
+        let activity:i64=db.query_row(
+            "SELECT (SELECT COUNT(*) FROM investment_pool_dividends) +
+                    (SELECT COUNT(*) FROM investment_pool_reinvestments)",
+            [],|r|r.get(0))?;
+        if activity==0{(None,"unknown")}
+        else{
+            // Every registered dividend immediately credits tracked broker
+            // cash on its payment date. Reinvestment consumes tracked cash.
+            // The result is NOT a verified broker statement balance.
+            let received:i64=db.query_row(
+                "SELECT COALESCE(SUM(amount),0) FROM investment_pool_dividends",
+                [],|r|r.get(0))?;
+            let spent:i64=db.query_row(
+                "SELECT COALESCE(SUM(cost),0) FROM investment_pool_reinvestments",
+                [],|r|r.get(0))?;
+            (Some(received.checked_sub(spent)
+                .ok_or_else(||invalid("Tracked dividend cash overflow"))?),"dividend_ledger_only")
+        }
+    };
     Ok(Cash{as_of:initial.as_ref().map(|x|x.1.clone()),
-        initial:initial.as_ref().map(|x|x.0),balance})
+        initial:initial.as_ref().map(|x|x.0),balance,status})
 }
 fn available_dividend(db:&Connection)->ApiResult<i64>{
-    // Historical dividend entitlements are retained even without a cash
-    // baseline, but are not assumed to be spendable brokerage cash.
-    let Some(as_of)=cash(db)?.as_of else{return Ok(0)};
+    // Track all dividend inflows and reinvestments; RDN snapshots do not erase
+    // historical dividend buying power or rights. Actual cash may separately
+    // be reconciled to a dated bank/broker statement.
     let received:i64=db.query_row(
-        "SELECT COALESCE(SUM(amount),0) FROM investment_pool_dividends WHERE paid_on>?1",
-        [&as_of],|r|r.get(0))?;
+        "SELECT COALESCE(SUM(amount),0) FROM investment_pool_dividends",
+        [],|r|r.get(0))?;
     let spent:i64=db.query_row(
-        "SELECT COALESCE(SUM(cost),0) FROM investment_pool_reinvestments WHERE traded_on>?1",
-        [&as_of],|r|r.get(0))?;
-    Ok(received.saturating_sub(spent))
+        "SELECT COALESCE(SUM(cost),0) FROM investment_pool_reinvestments",
+        [],|r|r.get(0))?;
+    received.checked_sub(spent).ok_or_else(||invalid("Dividend cash total overflow"))
 }
-fn dividend_available_on(db:&Connection,as_of:&str,trade_date:&str)->ApiResult<i64>{
+fn dividend_available_on(db:&Connection,trade_date:&str)->ApiResult<i64>{
     let received:i64=db.query_row(
+        "SELECT COALESCE(SUM(amount),0) FROM investment_pool_dividends
+         WHERE paid_on<=?1",[trade_date],|r|r.get(0))?;
+    let spent:i64=db.query_row(
+        "SELECT COALESCE(SUM(cost),0) FROM investment_pool_reinvestments
+         WHERE traded_on<=?1",[trade_date],|r|r.get(0))?;
+    received.checked_sub(spent).ok_or_else(||invalid("Dividend funds overflow"))
+}
+fn reconciled_cash_on(db:&Connection,as_of:&str,trade_date:&str,initial:i64)
+    ->ApiResult<i64>{
+    let dividends:i64=db.query_row(
         "SELECT COALESCE(SUM(amount),0) FROM investment_pool_dividends
          WHERE paid_on>?1 AND paid_on<=?2",
         params![as_of,trade_date],|r|r.get(0))?;
@@ -217,7 +256,8 @@ fn dividend_available_on(db:&Connection,as_of:&str,trade_date:&str)->ApiResult<i
         "SELECT COALESCE(SUM(cost),0) FROM investment_pool_reinvestments
          WHERE traded_on>?1 AND traded_on<=?2",
         params![as_of,trade_date],|r|r.get(0))?;
-    Ok(received.saturating_sub(spent))
+    initial.checked_add(dividends).and_then(|v|v.checked_sub(spent))
+        .ok_or_else(||invalid("Brokerage cash at trade date overflow"))
 }
 fn summary(db:&Connection)->ApiResult<Value>{
     personal_account(db)?;
@@ -322,6 +362,9 @@ fn record_cash(db:&mut Connection,input:&CashInput)->ApiResult<()>{
                 amount=excluded.amount,as_of=excluded.as_of,note=excluded.note,
                 recorded_at=excluded.recorded_at",
         params![input.amount,when,note,Utc::now().to_rfc3339()])?;
+    if cash(&tx)?.balance.is_some_and(|balance|balance<0){
+        return Err(invalid("Brokerage cash snapshot would make recorded later reinvestments exceed RDN cash"))
+    }
     tx.commit()?;Ok(())
 }
 pub async fn set_cash(State(s):State<AppState>,Json(input):Json<CashInput>)->ApiResult<Json<Value>>{
@@ -413,17 +456,39 @@ fn reinvest(db:&mut Connection,input:&ReinvestInput)->ApiResult<i64>{
     if !positions(db)?.iter().any(|p|p.ticker==ticker){
         return Err(invalid("Reinvest only into a ticker already held in the pooled portfolio"))
     }
-    let baseline=cash(db)?.as_of.ok_or_else(||invalid("Enter brokerage cash baseline"))?;
-    if date<baseline{return Err(invalid("Reinvestment cannot predate cash baseline"))}
+    // A dated opening position already includes prior purchases. Recording an
+    // older reinvestment as additional lots would silently double-count stock.
+    let opening_date:Option<String>=db.query_row(
+        "SELECT MAX(as_of) FROM investment_opening_positions
+         WHERE ticker=?1 AND voided_at IS NULL",[&ticker],|r|r.get(0))?;
+    if opening_date.as_deref().is_some_and(|d|date.as_str()<=d){
+        return Err(invalid("Reinvestment is on/before this ticker's opening stock snapshot; its lots may already be included"))
+    }
     let latest_reinvest:Option<String>=db.query_row(
         "SELECT MAX(traded_on) FROM investment_pool_reinvestments",[],|r|r.get(0))?;
     if latest_reinvest.as_deref().is_some_and(|d|date.as_str()<d){
         return Err(invalid("Reinvestment date must follow previous reinvestment"))
     }
-    let available=dividend_available_on(db,&baseline,&date)?;
-    if cost>available{return Err(invalid("Reinvestment exceeds net dividends received after the cash baseline and on/before trade date"))}
-    let broker=cash(db)?.balance.ok_or_else(||invalid("Enter actual brokerage cash balance first"))?;
-    if cost>broker{return Err(invalid("Insufficient actual brokerage cash for reinvestment"))}
+    let eligible=dividend_available_on(db,&date)?;
+    if cost>eligible{return Err(invalid("Reinvestment exceeds dividends received by this trade date"))}
+    if cost>available_dividend(db)?{
+        return Err(invalid("Reinvestment would overspend recorded dividends after later transactions"))
+    }
+    // Historical trades dated on/before a later verified RDN snapshot are
+    // already reflected in that snapshot; do not subtract them again.
+    // Without a snapshot, tracked dividend cash funds the reinvestment.
+    // With a snapshot before the trade, require real RDN on the trade date
+    // AND after every later recorded event to remain sufficient.
+    let rdn=cash(db)?;
+    if let (Some(as_of),Some(initial))=(rdn.as_of.as_deref(),rdn.initial){
+        if date.as_str()>as_of{
+            let at_trade=reconciled_cash_on(db,as_of,&date,initial)?;
+            if cost>at_trade{return Err(invalid("Insufficient reconciled RDN cash at trade date"))}
+            if cost>rdn.balance.unwrap_or(0){
+                return Err(invalid("Reinvestment would exceed current reconciled RDN cash"))
+            }
+        }
+    }
     let tx=db.transaction()?;
     tx.execute("INSERT INTO investment_pool_reinvestments
       (request_id,ticker,traded_on,lots,price_per_share,fee,cost,note,recorded_at)
@@ -471,7 +536,7 @@ mod tests{
         db.execute(
             "INSERT INTO investment_opening_positions(
                 request_id,ticker,as_of,shares,average_buy_cents,cost_basis,note,recorded_at)
-             VALUES('pooled-opening-2026','BMRI','2026-11-01',1000,432125,4321250,'','2026-11-01')",
+             VALUES('pooled-opening-2026','BMRI','2025-12-28',1000,432125,4321250,'','2026-11-01')",
             []).unwrap();
         db
     }
@@ -564,7 +629,7 @@ mod tests{
     }
 
     #[test]
-    fn historical_dividend_saves_without_cash_and_does_not_mint_rdn(){
+    fn historical_dividend_credits_tracked_rdn_without_inventing_broker_verification(){
         let mut db=fixture();
         let dividend=DividendInput{
             request_id:"history-dividend-jan-2026".into(),
@@ -574,8 +639,9 @@ mod tests{
         let id=record_dividend(&mut db,&dividend).unwrap();
         assert_eq!(record_dividend(&mut db,&dividend).unwrap(),id);
         let preview=summary(&db).unwrap();
-        assert_eq!(preview["cash"]["balance"],Value::Null);
-        assert_eq!(preview["dividend_cash_available"],0);
+        assert_eq!(preview["cash"]["balance"],240_000);
+        assert_eq!(preview["cash"]["status"],"dividend_ledger_only");
+        assert_eq!(preview["dividend_cash_available"],240_000);
         assert_eq!(preview["investors"][0]["dividends_received"],40_000);
         assert_eq!(preview["investors"][1]["dividends_received"],150_000);
         assert_eq!(preview["investors"][2]["dividends_received"],30_000);
@@ -586,11 +652,12 @@ mod tests{
             note:"Verified cash from broker".into(),
         }).unwrap();
         assert_eq!(cash(&db).unwrap().balance,Some(125_000));
-        assert_eq!(available_dividend(&db).unwrap(),0);
+        assert_eq!(cash(&db).unwrap().status,"reconciled_baseline");
+        assert_eq!(available_dividend(&db).unwrap(),240_000);
         assert_eq!(summary(&db).unwrap()["investors"][1]["dividends_received"],150_000);
     }
     #[test]
-    fn only_dividends_after_snapshot_can_fund_new_reinvestment(){
+    fn historical_dividends_stay_in_pool_but_verified_rdn_still_limits_reinvestment(){
         let mut db=fixture();
         record_dividend(&mut db,&DividendInput{
             request_id:"historical-dividend-001".into(),ticker:"BMRI".into(),
@@ -603,7 +670,7 @@ mod tests{
             request_id:"new-dividend-after-rdn".into(),ticker:"BMRI".into(),
             date:"2026-11-02".into(),amount:6_000,note:String::new(),
         }).unwrap();
-        assert_eq!(available_dividend(&db).unwrap(),6_000);
+        assert_eq!(available_dividend(&db).unwrap(),246_000);
         assert_eq!(cash(&db).unwrap().balance,Some(106_000));
         let too_large=ReinvestInput{
             request_id:"too-large-reinvest".into(),ticker:"BMRI".into(),
@@ -619,9 +686,87 @@ mod tests{
         };
         reinvest(&mut db,&small).unwrap();
         assert_eq!(cash(&db).unwrap().balance,Some(101_000));
-        assert_eq!(available_dividend(&db).unwrap(),1_000);
+        assert_eq!(available_dividend(&db).unwrap(),241_000);
         assert_eq!(positions(&db).unwrap()[0].lots,11);
         assert_eq!(summary(&db).unwrap()["investors"][1]["dividends_received"],153_750);
+    }
+
+    #[test]
+    fn dividend_credits_rdn_and_funds_seven_lots_before_later_cash_reconciliation(){
+        let mut db=fixture();
+        let receipt=DividendInput{
+            request_id:"historical-dividend-fund-7lots".into(),
+            ticker:"BMRI".into(),date:"2026-01-14".into(),
+            amount:2_897_741,note:String::new(),
+        };
+        record_dividend(&mut db,&receipt).unwrap();
+        assert_eq!(cash(&db).unwrap().balance,Some(2_897_741));
+        assert_eq!(cash(&db).unwrap().status,"dividend_ledger_only");
+        let buy=ReinvestInput{
+            request_id:"reinvest-7lots-oct2026".into(),ticker:"BMRI".into(),
+            date:"2026-10-23".into(),lots:7,price:3_860,fee:4_088,
+            note:String::new(),
+        };
+        let id=reinvest(&mut db,&buy).unwrap();
+        assert_eq!(reinvest(&mut db,&buy).unwrap(),id);
+        let state=summary(&db).unwrap();
+        assert_eq!(state["positions"][0]["lots"],17);
+        assert_eq!(state["total_cost_basis"],7_027_338);
+        assert_eq!(state["dividend_cash_available"],191_653);
+        assert_eq!(state["cash"]["balance"],191_653);
+        assert_eq!(state["cash"]["status"],"dividend_ledger_only");
+        // A zero RDN snapshot in August would contradict the October
+        // reinvestment and must not silently make cash negative.
+        let impossible_snapshot=record_cash(&mut db,&CashInput{
+            amount:0,as_of:"2026-08-01".into(),
+            note:"Contradicts later purchase".into(),
+        });
+        assert!(impossible_snapshot.is_err());
+        assert_eq!(cash(&db).unwrap().status,"dividend_ledger_only");
+        let cash_total=191_653;
+        // Snapshot recorded after October includes this reinvestment already.
+        // The same dividends/purchase must not be replayed twice into RDN.
+        record_cash(&mut db,&CashInput{
+            amount:cash_total,as_of:"2026-11-01".into(),
+            note:"Checked against broker cash".into(),
+        }).unwrap();
+        let reconciled=summary(&db).unwrap();
+        assert_eq!(reconciled["cash"]["balance"],cash_total);
+        assert_eq!(reconciled["cash"]["status"],"reconciled_baseline");
+        assert_eq!(reconciled["positions"][0]["lots"],17);
+        assert_eq!(reconciled["dividend_cash_available"],191_653);
+    }
+
+    #[test]
+    fn later_dividends_cannot_finance_an_earlier_dated_reinvestment(){
+        let mut db=fixture();
+        record_dividend(&mut db,&DividendInput{
+            request_id:"early-dividend-2026".into(),
+            ticker:"BMRI".into(),date:"2026-01-14".into(),
+            amount:500_000,note:String::new(),
+        }).unwrap();
+        record_dividend(&mut db,&DividendInput{
+            request_id:"later-dividend-2026".into(),
+            ticker:"BMRI".into(),date:"2026-11-02".into(),
+            amount:2_500_000,note:String::new(),
+        }).unwrap();
+        let before=summary(&db).unwrap();
+        assert_eq!(before["cash"]["balance"],3_000_000);
+        let request=ReinvestInput{
+            request_id:"too-early-for-later-div".into(),ticker:"BMRI".into(),
+            date:"2026-10-23".into(),lots:7,price:3_860,fee:4_088,
+            note:String::new(),
+        };
+        assert!(reinvest(&mut db,&request).is_err());
+        assert_eq!(summary(&db).unwrap()["positions"][0]["lots"],10);
+        assert_eq!(cash(&db).unwrap().balance,Some(3_000_000));
+        // The December 2025 opening lot snapshot also blocks duplicate old buys.
+        let duplicate=ReinvestInput{
+            request_id:"duplicate-old-stock-buy".into(),ticker:"BMRI".into(),
+            date:"2025-12-28".into(),lots:1,price:5_000,fee:0,
+            note:String::new(),
+        };
+        assert!(reinvest(&mut db,&duplicate).is_err());
     }
     #[test]
     fn preserves_exact_ownership_weights_and_dividend_pennies(){

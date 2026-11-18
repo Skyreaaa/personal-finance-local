@@ -66,33 +66,56 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
   const divAmount=integer(divValue,1);
   const lotCount=integer(buyLots,1,100_000),unitPrice=integer(buyPrice,1,100_000_000),fee=integer(buyFee,0);
   const cost=lotCount!=null&&unitPrice!=null&&fee!=null?lotCount*100*unitPrice+fee:null;
-  const reinvestReady=cost!=null&&cost>0&&Number.isSafeInteger(cost)&&
-    cost<=(pool?.dividend_cash_available??0)&&cost<=(pool?.cash.balance??-1)&&
-    !!pool?.cash.as_of&&buyDate>(pool?.cash.as_of??'');
   const holdings=pool?.positions??[];
   const hasTicker=(symbol:string)=>holdings.some(h=>h.ticker===symbol);
+  const openingAsOf=holdings.find(h=>h.ticker===buyTicker)?.opening_as_of??null;
   const cashAsOf=pool?.cash.as_of??null;
   const historicalDividendTotal=(pool?.dividends??[]).reduce((sum,item)=>sum+item.amount,0);
+  const paidByTrade=(pool?.dividends??[]).filter(item=>item.date<=buyDate)
+    .reduce((sum,item)=>sum+item.amount,0);
+  const spentByTrade=(pool?.reinvestments??[]).filter(item=>item.date<=buyDate)
+    .reduce((sum,item)=>sum+item.cost,0);
+  const eligibleByTrade=Math.max(0,paidByTrade-spentByTrade);
+  const dateAfterBaseline=!!cashAsOf&&buyDate>cashAsOf;
+  const accountedRdnAtTrade=dateAfterBaseline?
+    (pool?.cash.initial??0)+
+    (pool?.dividends??[]).filter(item=>item.date>cashAsOf!&&item.date<=buyDate)
+      .reduce((sum,item)=>sum+item.amount,0)-
+    (pool?.reinvestments??[]).filter(item=>item.date>cashAsOf!&&item.date<=buyDate)
+      .reduce((sum,item)=>sum+item.cost,0)
+    :eligibleByTrade;
+  const latestReinvestDate=(pool?.reinvestments??[])
+    .reduce((latest,item)=>item.date>latest?item.date:latest,'');
+  const reinvestReady=cost!=null&&cost>0&&Number.isSafeInteger(cost)&&
+    buyDate>=latestReinvestDate&&(!openingAsOf||buyDate>openingAsOf)&&
+    cost<=eligibleByTrade&&
+    cost<=(pool?.dividend_cash_available??0)&&cost<=accountedRdnAtTrade&&
+    (!dateAfterBaseline||cost<=(pool?.cash.balance??-1));
   const dividendPostingNote=!cashAsOf
-    ? 'Dividen historis boleh disimpan tanpa saldo RDN. Hak masing-masing investor dicatat, tetapi saldo kas tetap belum diketahui.'
+    ? 'Dividen neto otomatis masuk kas/RDN yang tercatat pada tanggal pembayaran. Saldo ini belum diverifikasi terhadap laporan broker.'
     : divDate<=cashAsOf
       ? 'Dividen ini bertanggal sebelum/tepat pada snapshot RDN ('+cashAsOf+'). Hak investor dicatat, tetapi saldo kas RDN tidak ditambah lagi agar tidak terhitung dua kali.'
       : 'Dividen setelah snapshot RDN akan menambah saldo kas sekuritas dan dibagi sesuai persentase kepemilikan.';
-  const reinvestProblem=!cashSet
-    ? 'Saldo RDN belum diinput. Dividen historis yang dicatat: '+rupiah(historicalDividendTotal)+
-      '. Belum bisa dipastikan sebagai dana siap reinvestasi.'+
-      (cost!=null&&cost>historicalDividendTotal
-        ? ' Selisih terhadap total dividen tercatat: '+rupiah(cost-historicalDividendTotal)+'.'
-        : '')
-    : buyDate<=(cashAsOf??'')
-      ? 'Tanggal reinvestasi harus sesudah snapshot RDN ('+cashAsOf+'). Transaksi lama yang sudah tercakup dalam saldo RDN tidak boleh dipotong dua kali.'
-      : cost===null||!Number.isSafeInteger(cost)||cost<=0
-        ? 'Masukkan jumlah lot, harga per lembar, dan fee yang valid.'
+  const reinvestProblem=cost===null||!Number.isSafeInteger(cost)||cost<=0
+    ? 'Masukkan jumlah lot, harga per lembar, dan fee yang valid.'
+    : openingAsOf&&buyDate<=openingAsOf
+      ? 'Pembelian pada/sebelum snapshot posisi awal '+openingAsOf+' tidak boleh ditambahkan lagi: lot tersebut mungkin sudah termasuk dalam total saham awal.'
+      : buyDate<latestReinvestDate
+      ? 'Tanggal tidak boleh lebih awal dari reinvestasi terakhir ('+latestReinvestDate+').'
+      : cost>eligibleByTrade
+        ? 'Dividen yang sudah diterima sampai '+buyDate+' belum cukup. Kekurangan: '+rupiah(cost-eligibleByTrade)+'.'
         : cost>(pool?.dividend_cash_available??0)
-          ? 'Dividen yang tercatat dan tersedia setelah snapshot RDN belum cukup. Kekurangan: '+rupiah(cost-(pool?.dividend_cash_available??0))+'.'
-          : cost>(pool?.cash.balance??-1)
-            ? 'Saldo RDN belum cukup. Kekurangan: '+rupiah(cost-(pool?.cash.balance??0))+'.'
-            : null;
+          ? 'Dividen tersisa setelah seluruh reinvestasi masih kurang: '+rupiah(cost-(pool?.dividend_cash_available??0))+'.'
+          : cost>accountedRdnAtTrade
+            ? 'Kas RDN yang tercatat pada tanggal transaksi belum cukup. Kekurangan: '+rupiah(cost-accountedRdnAtTrade)+'.'
+            : dateAfterBaseline&&cost>(pool?.cash.balance??-1)
+              ? 'Saldo RDN terverifikasi saat ini belum cukup. Kekurangan: '+rupiah(cost-(pool?.cash.balance??0))+'.'
+              : null;
+  const cashSource=pool?.cash.status==='reconciled_baseline'
+    ? 'Berdasarkan saldo broker yang direkonsiliasi'
+    : pool?.cash.status==='dividend_ledger_only'
+      ? 'Kas dari dividen dan reinvestasi tercatat · belum diverifikasi ke broker'
+      : 'Belum ada kas masuk yang tercatat atau saldo broker yang diverifikasi';
   useEffect(()=>{
     if(pool?.positions.length){
       const symbols=pool.positions.map(h=>h.ticker);
@@ -118,7 +141,7 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
         <article className="card"><small>Kontribusi modal historis</small><strong>{rupiah(contributions)}</strong><p>Dasar persentase, bukan cash</p></article>
         <article className="card"><small>Cost basis seluruh saham</small><strong>{rupiah(pool.total_cost_basis)}</strong></article>
         <article className="card"><small>Unrealized profit/loss</small><strong>{display(pool.unrealized_pnl)}</strong><p>Close terakhir − average buy</p></article>
-        <article className="card"><small>Cash RDN sesungguhnya</small><strong>{display(pool.cash.balance)}</strong><p>Terpisah dari kontribusi modal</p></article>
+        <article className="card"><small>Cash / RDN tercatat</small><strong>{display(pool.cash.balance)}</strong><p>{cashSource}</p></article>
       </div>
       <section className="card investment-ledger-card pooled-data-card">
         <h3>Kepemilikan berdasarkan kontribusi</h3>
@@ -215,12 +238,12 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
           void save(()=>api.investmentPoolCash(cashValue,rdnDate),'Saldo RDN aktual disimpan.',()=>setRdn(''));
         }}>
           <div className="kicker">02 · CASH RDN</div><h3>Sisa kas di sekuritas</h3>
-          <p>Masukkan saldo RDN aktual yang tersisa. Rp24 juta kontribusi investor tidak dimasukkan ke saldo ini.</p>
+          <p>Dividen otomatis masuk kas/RDN yang tercatat. Gunakan form ini hanya untuk mencocokkan saldo aktual dari laporan broker pada tanggal tertentu. Kontribusi investor tidak dihitung sebagai cash.</p>
           <div className="pooled-fields">
             <label>Kas aktual (Rp)<input required type="number" step="1" min="0" value={rdn} onChange={e=>setRdn(e.target.value)}/></label>
             <label>Tanggal saldo<input required type="date" max={today()} value={rdnDate} onChange={e=>setRdnDate(e.target.value)}/></label>
           </div>
-          <p>Saldo saat ini: <strong>{display(pool.cash.balance)}</strong></p>
+          <p>Saldo tercatat: <strong>{display(pool.cash.balance)}</strong> · {cashSource}</p>
           <button type="submit" className="primary" disabled={busy||cashValue===null||
             (cashSet&&(pool.dividends.length>0||pool.reinvestments.length>0))}>
             {cashSet?'Perbaiki baseline':'Simpan cash RDN'}</button>
@@ -234,7 +257,7 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
           }),'Dividen neto dibagi sesuai persentase.',()=>{setDivKey(uid());setDivValue('');});
         }}>
           <div className="kicker">03 · DIVIDEN</div><h3>Dividen diterima</h3>
-          <p>Input total dividen neto. Riwayat dividen boleh disimpan meskipun saldo kas RDN saat ini belum diketahui.</p>
+          <p>Dividen neto otomatis menambah cash/RDN pada tanggal diterima, dan haknya dibagikan sesuai persentase modal investor.</p>
           <div className="pooled-fields">
             <label>Ticker<select value={divTicker} onChange={e=>setDivTicker(e.target.value)}>
               {!holdings.length&&<option value="BMRI">BMRI</option>}
@@ -272,9 +295,13 @@ export default function InvestmentsLedgerPanel({onLedgerChange}:{onLedgerChange?
             <label>Fee total (Rp)<input required type="number" min="0" step="1" value={buyFee} onChange={e=>setBuyFee(e.target.value)}/></label>
             <label>Tanggal<input required type="date" max={today()} value={buyDate} onChange={e=>setBuyDate(e.target.value)}/></label>
           </div>
-          <p>Total dividen tercatat: <strong>{rupiah(historicalDividendTotal)}</strong>.
-            Dividen yang tersedia sejak snapshot RDN: <strong>{rupiah(pool.dividend_cash_available)}</strong>.
+          <p>Total dividen masuk: <strong>{rupiah(historicalDividendTotal)}</strong>.
+            Dana dividen tersedia sampai {buyDate}: <strong>{rupiah(eligibleByTrade)}</strong>.
             Biaya pembelian: <strong>{cost===null?'—':rupiah(cost)}</strong>.</p>
+          {cashAsOf&&buyDate<=cashAsOf&&
+            <p className="investment-form-note">Reinvestasi historis ini akan menambah lot dan cost basis, tetapi tidak akan mengurangi kembali snapshot saldo RDN {cashAsOf} karena transaksi lama sudah tercakup di sana.</p>}
+          {!cashAsOf&&<p className="investment-form-note">
+            Reinvestasi memakai kas dari dividen tercatat; saldo aktual tetap perlu dicocokkan ke broker.</p>}
           {reinvestProblem&&<p className="investment-price-warning" role="status">
             {reinvestProblem}</p>}
           <button type="submit" className="primary" disabled={busy||!reinvestReady||!hasTicker(buyTicker)}>Catat reinvestasi</button>
